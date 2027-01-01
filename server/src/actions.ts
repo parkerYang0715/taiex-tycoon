@@ -4,15 +4,12 @@
 // each battle at most 7 devices (6 players + 1 main/spectator screen).
 // Phase timeouts, none counting toward the next phase: lobby 15 min
 // (host never starts -> release), role picking 2 min (unlocked
-// players auto-random-lock, then a grace window to initialize the
-// battle — once everyone is locked the window rolls forward while
-// anyone still polls, and a fresh guest may rescue-initialize if
-// the host device is silent or its init record has not landed in
-// 15s, so a starting battle never dissolves on the picking clock),
-// battle 2 hours from game start. In the battle's last
-// minute clients warn, and at T-10s force-settle (highest net worth
-// wins); the server reveals settle secrets to the elected settler
-// from T-20s. Deadlines are enforced lazily at the top of every
+// players auto-random-lock; once everyone is locked the server
+// generates month 1, and the grace window rolls forward while
+// anyone still polls so a starting battle never dissolves on the
+// picking clock), battle 2 hours from game start. In the battle's last
+// minute clients warn, and at T-10s the server force-settles
+// (highest net worth wins). Deadlines are enforced lazily at the top of every
 // action (purgeExpired), so an expired room frees its slot and code
 // immediately on next touch. Two watchdog releases sit on top, in
 // every phase: everyone explicitly leaving dissolves the room at
@@ -27,17 +24,16 @@
 //
 // Simultaneous turns: each month every player acts at once on
 // their own device (2-minute month clock, stamped server-side at
-// month start). Moves are submitted in fixed typed fields; the elected
-// driver device (host while fresh, else lowest-seat fresh player)
-// applies them to the shared battle in server timestamp order —
-// chip-pool impact follows action order — and records one typed
+// month start). Moves are submitted in fixed typed fields; the
+// server applies them to the shared battle in timestamp order —
+// chip-pool impact follows action order — and publishes one typed
 // battle version per batch with a live feed of trades/specials for
 // every device. The battle fields live in the split
 // room_battle* tables (see battle.ts), one named typed column
 // per field. Month settles when
 // all players are done or the clock expires (unfinished auto-buy
 // the dividend ETF, 10% cash); offline/left seats are CPU-driven
-// by the driver. Guru trades and intel stay secret from other
+// on the server. Guru trades and intel stay secret from other
 // devices all month (financials frozen at month start in their
 // battle copies); guru specials public.
 //
@@ -65,12 +61,15 @@ import type { BatchItem } from "drizzle-orm/batch";
 import * as schema from "./schema";
 import {
   battleRowDeleteStatements, battleSchema, battleVersionStatements,
-  deleteBattleRows, expandInitBattle, initBattleSchema,
+  deleteBattleRows, initBattleSchema,
   deleteBattleVersion, deleteOlderBattleVersions,
   deleteOrphanBattleRows, guruSeatsOf, loadBattle,
   loadBattlePlayerDone, loadBattleSummary, redactBattle, ROLE_IDS,
   sanitizeBattle, sanitizeDisplayText, type Battle,
 } from "./battle";
+import {
+  advanceServerMonth, startServerMonth1, tickServerBattle,
+} from "./sim";
 
 const MAX_ROOMS = 25;
 
@@ -365,7 +364,10 @@ async function purgeExpiredInner(ctx: Ctx, now: number): Promise<void> {
           lt(schema.rooms.expiresAt, now),
         ))
         .returning({ code: schema.rooms.code });
-      if (claimed[0]) await autoLockUnlocked(ctx, room.code, now);
+      if (claimed[0]) {
+        await autoLockUnlocked(ctx, room.code, now);
+        await startRoomBattle(ctx, room.code);
+      }
       continue;
     }
     if (expired && !idle && !allGone &&
@@ -1186,6 +1188,243 @@ async function recordBattle(
     interactDeadlineAt: incoming.interact?.deadlineAt ?? null,
   };
 }
+void recordBattle;
+
+function roomSettings(room: Room): { goal: number; etfRate: number; margin: boolean } {
+  return {
+    goal: room.goalNtd,
+    etfRate: room.dividendRate,
+    margin: room.marginEnabled === 1,
+  };
+}
+
+/* Publish a server-generated battle as the next immutable version.
+   The claim still switches rooms.version from the base version, so
+   exactly one writer wins. */
+async function publishServerBattle(
+  ctx: Ctx,
+  args: {
+    code: string;
+    baseVersion: number;
+    battle: Battle;
+    appliedMoveIds?: number[];
+    monthStarted: boolean;
+  },
+): Promise<{ ok: boolean; version: number }> {
+  const now = Date.now();
+  const room = await loadRoom(ctx, args.code);
+  if (!room || room.version !== args.baseVersion) {
+    return { ok: false, version: room?.version ?? 0 };
+  }
+  const players = await playersOf(ctx, args.code);
+  const incoming = sanitizeBattle(args.battle);
+  if (!incoming || incoming.players.length !== players.length) {
+    return { ok: false, version: room.version };
+  }
+  const summary = room.phase === "playing" || room.phase === "finished"
+    ? await loadBattleSummary(ctx, args.code, room.version)
+    : null;
+  const roomBattle = summary
+    ? await loadBattle(ctx, args.code, room.version, summary)
+    : null;
+  const phase = incoming.screen === "win"
+    ? "finished"
+    : room.phase === "picking"
+      ? "playing"
+      : room.phase;
+  const expiresAt = room.phase === "picking" ? now + BATTLE_TTL_MS : room.expiresAt;
+  if (args.monthStarted) {
+    incoming.monthDeadlineAt = now + MONTH_TTL_MS;
+  } else if (incoming.screen === "game" && summary?.monthDeadlineAt != null) {
+    incoming.monthDeadlineAt = summary.monthDeadlineAt;
+  }
+  if (incoming.interact) {
+    if (roomBattle?.interact?.month === incoming.interact.month &&
+        roomBattle.interact.deadlineAt != null) {
+      incoming.interact.deadlineAt = roomBattle.interact.deadlineAt;
+    } else if (incoming.interact.deadlineAt == null) {
+      incoming.interact.deadlineAt = now + INTERACT_TTL_MS;
+    }
+  }
+  const db = ctx.db<typeof schema>();
+  const maxStored = await db
+    .select({
+      maxVersion: sql<number>`COALESCE(MAX(${schema.roomBattle.stateVersion}), 0)`,
+    })
+    .from(schema.roomBattle)
+    .where(eq(schema.roomBattle.roomCode, args.code));
+  let newVersion = Math.max(
+    room.version + 1, (maxStored[0]?.maxVersion ?? 0) + 1);
+  const runPublish = async (version: number): Promise<boolean> => {
+    const battleStatements = battleVersionStatements(
+      ctx, args.code, version, incoming);
+    const claimIndex = battleStatements.length;
+    const statements: BatchItem<"sqlite">[] = [
+      ...battleStatements,
+      db.update(schema.rooms)
+        .set({ version, phase, expiresAt })
+        .where(and(
+          eq(schema.rooms.code, args.code),
+          eq(schema.rooms.version, args.baseVersion),
+          sql`(SELECT COUNT(*) FROM room_players WHERE room_code = ${args.code}) = ${players.length}`,
+        ))
+        .returning({ version: schema.rooms.version }),
+    ];
+    if (args.appliedMoveIds?.length) {
+      statements.push(db.run(sql`
+        UPDATE room_turn_moves SET applied_at = ${now}
+        WHERE room_code = ${args.code} AND applied_at IS NULL
+          AND id IN (${sql.join(
+            args.appliedMoveIds.map((id) => sql`${id}`), sql`, `)})
+          AND EXISTS (SELECT 1 FROM rooms
+                      WHERE code = ${args.code} AND version = ${version})
+      `));
+    }
+    if (args.monthStarted) {
+      statements.push(db.run(sql`
+        DELETE FROM room_turn_moves
+        WHERE room_code = ${args.code} AND applied_at IS NULL
+          AND month < ${incoming.month}
+          AND EXISTS (SELECT 1 FROM rooms
+                      WHERE code = ${args.code} AND version = ${version})
+      `));
+    }
+    if (room.phase === "picking") {
+      statements.push(db.run(sql`
+        INSERT INTO room_flow_marks
+          (room_code, seat, is_host, is_spectator, event, phase,
+           state_version, error_code, duration_ms, player_count, created_at)
+        SELECT ${args.code}, NULL, 0, 0, 'init_recorded', ${phase},
+               ${version}, NULL, NULL, ${players.length}, ${now}
+        WHERE EXISTS (SELECT 1 FROM rooms
+                      WHERE code = ${args.code} AND version = ${version})
+      `));
+    }
+    const [first, ...rest] = statements;
+    if (!first) return false;
+    const results = await db.batch([first, ...rest]) as unknown[];
+    const claimed = results[claimIndex] as { version: number }[] | undefined;
+    return !!claimed?.length;
+  };
+  let claimed = false;
+  for (let attempt = 0; attempt < 5; attempt++) {
+    try {
+      claimed = await runPublish(newVersion);
+      break;
+    } catch {
+      const check = await loadRoom(ctx, args.code).catch(() => null);
+      if (!check || check.version !== args.baseVersion) {
+        return { ok: false, version: check?.version ?? room.version };
+      }
+      const orphan = await loadBattleSummary(ctx, args.code, newVersion)
+        .catch(() => null);
+      if (!orphan) return { ok: false, version: room.version };
+      newVersion++;
+      if (attempt === 4) return { ok: false, version: room.version };
+    }
+  }
+  if (!claimed) {
+    const check = await loadRoom(ctx, args.code).catch(() => null);
+    return { ok: false, version: check?.version ?? room.version };
+  }
+  if (newVersion % 4 === 0 || newVersion > room.version + 1) {
+    await deleteOlderBattleVersions(ctx, args.code, newVersion)
+      .catch(() => undefined);
+  }
+  ctx.invalidateQueries();
+  return { ok: true, version: newVersion };
+}
+
+async function startRoomBattle(ctx: Ctx, code: string): Promise<void> {
+  const room = await loadRoom(ctx, code);
+  if (!room || room.phase !== "picking") return;
+  const players = await playersOf(ctx, code);
+  if (players.length < 2 || players.some((p) => p.locked !== 1 || !p.roleId)) {
+    return;
+  }
+  const battle = await startServerMonth1({
+    players: players.map((p) => ({
+      seat: p.seat, name: p.name, roleId: p.roleId,
+    })),
+    settings: roomSettings(room),
+  });
+  if (!battle) return;
+  await publishServerBattle(ctx, {
+    code, baseVersion: room.version, battle, monthStarted: true,
+  });
+}
+
+async function tickRoomBattle(ctx: Ctx, code: string): Promise<void> {
+  const now = Date.now();
+  const room = await loadRoom(ctx, code);
+  if (!room || room.phase !== "playing") return;
+  const summary = await loadBattleSummary(ctx, code, room.version);
+  if (!summary) return;
+  const db = ctx.db<typeof schema>();
+  const pending = await db.select().from(schema.roomTurnMoves)
+    .where(and(
+      eq(schema.roomTurnMoves.roomCode, code),
+      sql`${schema.roomTurnMoves.appliedAt} IS NULL`,
+    ))
+    .orderBy(asc(schema.roomTurnMoves.id))
+    .limit(50);
+  const players = await playersOf(ctx, code);
+  const someoneAway = players.some((p) =>
+    p.leftAt != null || now - p.lastSeenAt > OFFLINE_MS);
+  const monthExpired = summary.screen === "game" &&
+    summary.monthDeadlineAt != null && now > summary.monthDeadlineAt;
+  const interactDue = summary.screen === "settle" &&
+    summary.interactMonth != null;
+  const finalDue = room.expiresAt - now <= 10_000;
+  if (!pending.length && !someoneAway && !monthExpired &&
+      !summary.pendingSettle && !interactDue && !finalDue) {
+    return;
+  }
+  const battle = await loadBattle(ctx, code, room.version, summary);
+  if (!battle) return;
+  const result = await tickServerBattle({
+    battle,
+    settings: roomSettings(room),
+    moves: pending.map((r) => ({
+      id: r.id, seat: r.seat, month: r.month, kind: r.kind,
+      tradeSide: r.tradeSide, stockCode: r.stockCode,
+      tradeAmountNtd: r.tradeAmountNtd, closeAll: r.closeAll === 1,
+      specialActionId: r.specialActionId,
+      interactTargetSeat: r.interactTargetSeat,
+    })),
+    players: players.map((p) => ({
+      seat: p.seat,
+      left: p.leftAt != null,
+      online: p.leftAt == null && now - p.lastSeenAt <= OFFLINE_MS,
+    })),
+    now,
+    monthDeadlineAt: summary.monthDeadlineAt,
+    battleExpiresAt: room.expiresAt,
+  });
+  if (!result?.changed) return;
+  const monthStarted = result.battle.screen === "game" &&
+    result.battle.month > battle.month;
+  await publishServerBattle(ctx, {
+    code,
+    baseVersion: room.version,
+    battle: result.battle,
+    appliedMoveIds: result.appliedMoveIds,
+    monthStarted,
+  });
+}
+
+async function ensureRoomSim(ctx: Ctx, code: string): Promise<void> {
+  const room = await loadRoom(ctx, code);
+  if (!room) return;
+  if (room.phase === "picking") {
+    const players = await playersOf(ctx, code);
+    if (players.length >= 2 && players.every((p) => p.locked === 1)) {
+      await startRoomBattle(ctx, code);
+    }
+    return;
+  }
+  if (room.phase === "playing") await tickRoomBattle(ctx, code);
+}
 
 export const Actions = {
   createRoom: defineAction({
@@ -1840,6 +2079,12 @@ export const Actions = {
          the CPU: their old seat tag no longer reads the room
          (in particular not their own guru intel). */
       if (me && me.leftAt != null) return { ...empty, error: "not_member" };
+      /* The server starts the battle when everyone is locked and
+         keeps applying queued operations on each poll, so every
+         device sees the same board without a driver device. */
+      await withRoomLock(args.code, () => ensureRoomSim(ctx, args.code));
+      [room, players, spectators] = await loadView();
+      if (!room) return { ...empty, error: "expired_or_not_found" };
       /* Idle watchdog: this device's last human touch (reported
          as an age, so clock skew cannot fake freshness) refreshes
          the room clock; the poll itself does not. If nobody on
@@ -2171,13 +2416,9 @@ export const Actions = {
       const allLocked = after.length >= 2 &&
         after.every((p) => p.locked === 1);
       if (allLocked) {
-        /* The battle starts from this lock, not from the picking
-           deadline: guarantee a full 60s init window from now
-           (locks landing at 1:55 used to leave the host device
-           seconds to record before the room dissolved), and mark
-           the grace window open so a fresh player may initialize
-           if the host device goes silent instead of the room
-           dying with everyone locked. */
+        /* Everyone is locked: the server generates month 1 and
+           publishes it. The picking grace only covers a failed
+           start so the next poll can retry. */
         await db.update(schema.rooms)
           .set({
             expiresAt: Math.max(room.expiresAt, now + PICKING_GRACE_MS),
@@ -2187,6 +2428,7 @@ export const Actions = {
             eq(schema.rooms.code, args.code),
             eq(schema.rooms.phase, "picking"),
           ));
+        await startRoomBattle(ctx, args.code);
       }
       ctx.invalidateQueries();
       return { ok: true, error: null, roleId, allLocked };
@@ -2237,6 +2479,7 @@ export const Actions = {
           eq(schema.roomTurnMoves.moveReceiptTag, args.moveReceiptTag),
         )).limit(1);
       if (existing[0]) {
+        await tickRoomBattle(ctx, args.code);
         return { ok: true, error: null, moveId: existing[0].id, serverNow: now };
       }
       const summary = await loadBattleSummary(ctx, args.code, room.version);
@@ -2335,6 +2578,7 @@ export const Actions = {
         return { ok: false, error: "month_over", moveId: null, serverNow: now };
       }
       ctx.invalidateQueries();
+      await tickRoomBattle(ctx, args.code);
       return { ok: true, error: null, moveId: inserted[0]?.id ?? null, serverNow: now };
     },
   }),
@@ -2361,7 +2605,24 @@ export const Actions = {
       interactDeadlineAt: z.number().nullable(),
     }),
     async handler(ctx, args) {
-      return recordBattle(ctx, args);
+      /* Online boards are generated and updated on the server.
+         A leftover client record is acknowledged with the live
+         version so a cached older client shows the room battle. */
+      const room = await loadRoom(ctx, args.code);
+      if (!room) {
+        return {
+          ok: false, error: "expired_or_not_found", version: 0,
+          monthDeadlineAt: null, interactDeadlineAt: null,
+        };
+      }
+      const summary = room.phase === "playing" || room.phase === "finished"
+        ? await loadBattleSummary(ctx, args.code, room.version)
+        : null;
+      return {
+        ok: true, error: null, version: room.version,
+        monthDeadlineAt: summary?.monthDeadlineAt ?? null,
+        interactDeadlineAt: null,
+      };
     },
   }),
 
@@ -2413,13 +2674,14 @@ export const Actions = {
           recorded: false, alreadyRecorded: false, monthDeadlineAt: null,
         };
       }
-      /* Idempotent confirm: the battle already landed (this
-         device's earlier attempt whose response was lost, or the
-         rescue seat won the race). Report the live version so
-         the sender fetches and shows the recorded battle instead
-         of retrying a stale-base record until dissolution. */
-      if ((room.phase === "playing" || room.phase === "finished") &&
-          room.version > args.baseBattleVersion) {
+      /* The server generates month 1. A leftover client init
+         confirms the live battle if it already landed, or asks
+         the server to start it when everyone is locked. */
+      if (room.phase === "picking") {
+        await startRoomBattle(ctx, args.code);
+        room = (await loadRoom(ctx, args.code)) ?? room;
+      }
+      if (room.phase === "playing" || room.phase === "finished") {
         const summary = await loadBattleSummary(ctx, args.code, room.version);
         return {
           ok: true, error: null, version: room.version,
@@ -2427,48 +2689,77 @@ export const Actions = {
           monthDeadlineAt: summary?.monthDeadlineAt ?? null,
         };
       }
-      const battle = expandInitBattle(args.battle);
-      if (!battle) {
-        if (room.phase === "picking") {
-          await writeFlowMark(ctx, {
-            code: args.code, seat: me?.seat ?? null, isHost: iAmHost,
-            isSpectator: !me, event: "init_rejected", phase: room.phase,
-            version: room.version, errorCode: "bad_state", durationMs: null,
-            playerCount: players.length, now,
-          });
-        }
-        return {
-          ok: false, error: "bad_state", version: room.version,
-          recorded: false, alreadyRecorded: false, monthDeadlineAt: null,
-        };
-      }
-      const res = await recordBattle(ctx, {
-        code: args.code,
-        deviceTag: args.deviceTag,
-        baseBattleVersion: args.baseBattleVersion,
-        battle,
-      });
-      if (!res.ok && res.error === "stale") {
-        /* The claim race was lost to a record that landed (this
-           device's earlier attempt or the rescue seat): confirm
-           it the same way as a retry, so the sender shows the
-           recorded battle instead of a rejection. */
-        const live = await loadRoom(ctx, args.code).catch(() => null);
-        if (live && (live.phase === "playing" || live.phase === "finished") &&
-            live.version > args.baseBattleVersion) {
-          const summary = await loadBattleSummary(ctx, args.code, live.version)
-            .catch(() => null);
-          return {
-            ok: true, error: null, version: live.version,
-            recorded: false, alreadyRecorded: true,
-            monthDeadlineAt: summary?.monthDeadlineAt ?? null,
-          };
-        }
-      }
       return {
-        ok: res.ok, error: res.error, version: res.version,
-        recorded: res.ok, alreadyRecorded: false,
-        monthDeadlineAt: res.monthDeadlineAt,
+        ok: false, error: "bad_phase", version: room.version,
+        recorded: false, alreadyRecorded: false, monthDeadlineAt: null,
+      };
+    },
+  }),
+
+  advanceMonth: defineAction({
+    description:
+      "Starts the next month on the server after settlement (and after any interaction-card choices). The host may advance; if the host device has been silent past 8s, the replacement driver may advance instead.",
+    request: z.object({
+      code: z.string().trim().regex(/^\d{4}$/),
+      deviceTag: z.string().min(1).max(64),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      error: z.string().nullable(),
+      version: z.number(),
+    }),
+    async handler(ctx, args) {
+      const now = Date.now();
+      await purgeExpired(ctx, now, args.code);
+      const room = await loadRoom(ctx, args.code);
+      if (!room) return { ok: false, error: "expired_or_not_found", version: 0 };
+      if (room.phase !== "playing") {
+        return { ok: false, error: "bad_phase", version: room.version };
+      }
+      const players = await playersOf(ctx, args.code);
+      const spectators = await ctx.db<typeof schema>()
+        .select().from(schema.roomSpectators)
+        .where(eq(schema.roomSpectators.roomCode, args.code));
+      const me = meOf(players, args.deviceTag);
+      const iAmHost = args.deviceTag === room.hostDeviceTag;
+      if ((!me && !iAmHost) || (me && me.leftAt != null)) {
+        return { ok: false, error: "not_member", version: room.version };
+      }
+      const driver = electDriver(room, players, spectators, now);
+      if (!iAmHost && driver.deviceTag !== args.deviceTag) {
+        return { ok: false, error: "not_host", version: room.version };
+      }
+      await tickRoomBattle(ctx, args.code);
+      const live = await loadRoom(ctx, args.code);
+      if (!live || live.phase !== "playing") {
+        return { ok: false, error: "bad_phase", version: live?.version ?? room.version };
+      }
+      const summary = await loadBattleSummary(ctx, args.code, live.version);
+      const battle = summary
+        ? await loadBattle(ctx, args.code, live.version, summary)
+        : null;
+      if (!battle || battle.screen !== "settle" || battle.winnerSeat != null) {
+        return { ok: false, error: "bad_state", version: live.version };
+      }
+      if (battle.interact?.draws.some((d) => !d.resolved)) {
+        return { ok: false, error: "interact_pending", version: live.version };
+      }
+      const next = await advanceServerMonth({
+        battle, settings: roomSettings(live),
+      });
+      if (!next) {
+        return { ok: false, error: "bad_state", version: live.version };
+      }
+      const published = await publishServerBattle(ctx, {
+        code: args.code,
+        baseVersion: live.version,
+        battle: next,
+        monthStarted: true,
+      });
+      return {
+        ok: published.ok,
+        error: published.ok ? null : "stale",
+        version: published.version,
       };
     },
   }),
@@ -2812,7 +3103,7 @@ function withRoomLock<T>(code: string, fn: () => Promise<T>): Promise<T> {
 }
 for (const name of [
   "createRoom", "joinRoom", "joinSpectator", "startPicking", "backToLobby", "lockRole",
-  "submitTurnMove", "resetRoom", "leaveRoom", "closeRoom",
+  "submitTurnMove", "advanceMonth", "recordInitBattle", "resetRoom", "leaveRoom", "closeRoom",
 ] as const) {
   const def = Actions[name] as unknown as {
     handler: (ctx: Ctx, args: { code?: string }) => Promise<unknown>;

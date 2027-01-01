@@ -4,11 +4,16 @@
     "lib": ["ES2022"],
     "types": ["bun-types"],
     "outDir": "./dist",
-    "rootDir": ".",
+    "rootDir": "..",
     "tsBuildInfoFile": "./.tsbuildinfo.server",
     "paths": {
       "@space/privileged": ["./.generated/privileged.contract"]
     }
   },
-  "include": ["src/**/*", ".generated/**/*"]
+  "include": [
+    "src/**/*",
+    ".generated/**/*",
+    "../client/src/game/engine.js",
+    "../client/src/game/engine.d.ts"
+  ]
 }
