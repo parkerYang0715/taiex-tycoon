@@ -458,8 +458,12 @@ function screenMatchesRoom(): boolean {
    without it every remaining player sat on "Waiting for host…"
    even though a replacement driver was already elected. */
 function canAdvanceMonth(): boolean {
-  if (!seatInfo || seatInfo.isSpectator) return false;
+  if (!seatInfo) return false;
+  /* Host first: a TV host is both spectator and host, and it
+     advances the month while connected. Only non-host
+     spectators are excluded below. */
   if (seatInfo.isHost) return true;
+  if (seatInfo.isSpectator) return false;
   if (!room || !room.isDriver) return false;
   const elapsed = Date.now() - lastPollAt;
   return room.hostLastSeenAgoMs + elapsed > STALE_MS;
@@ -1189,7 +1193,24 @@ async function sendBattleUpdate(force = false, appliedMoveIds?: number[]): Promi
   if (!seatInfo || !room) return false;
   /* A record wedged by background-tab timer throttling must not
      block every retry forever (host in month 1, guest stranded). */
-  if (sending && Date.now() - sendStartedAt < 12_000) return false;
+  if (sending && force) {
+    /* Serialize mutation + saving: a forced save (driver applied
+       queued moves) waits for the in-flight record instead of
+       returning early and leaving a mutated board unpublished
+       while its move stays queued. */
+    const waitStart = Date.now();
+    while (sending && Date.now() - waitStart < 12_000) {
+      await new Promise((r) => window.setTimeout(r, 100));
+    }
+    if (sending) {
+      if (speculativeRestorePending) {
+        forceBattleFetch = true;
+        await pollRoom(true);
+      }
+      return false;
+    }
+    if (!seatInfo || !room) return false;
+  } else if (sending && Date.now() - sendStartedAt < 12_000) return false;
   /* Settlement screen held behind the animation queue: this
      device must not record anything until it shows. */
   if (deferredScreen) return false;
@@ -1229,7 +1250,8 @@ async function sendBattleUpdate(force = false, appliedMoveIds?: number[]): Promi
     }
     return false;
   }
-  if (!isLocalInit && !screenMatchesRoom()) {
+  if (!isLocalInit && !screenMatchesRoom() &&
+      !(speculativeRestorePending && appliedVersion === roomVersion)) {
     if (room.phase !== "picking" && !forceBattleFetch) {
       forceBattleFetch = true;
       void pollRoom(true);
@@ -1266,7 +1288,13 @@ async function sendBattleUpdate(force = false, appliedMoveIds?: number[]): Promi
     (battle.screen === "settle" && canSettle()) ||
     (seatInfo.isHost && battle.screen !== "game") ||
     (room.phase === "picking" && canInitOnline(room));
-  if (!writer) return false;
+  if (!writer) {
+    if (speculativeRestorePending) {
+      forceBattleFetch = true;
+      void pollRoom(true);
+    }
+    return false;
+  }
   const seq = ++sendSeq;
   const sendCode = seatInfo.code;
   const sendTag = seatInfo.deviceTag;
@@ -2129,7 +2157,14 @@ async function driverInteractWork(view: RoomView): Promise<void> {
     })
     .map((d) => d.seat);
   if (!moves.length && !offlineHolders.length && !deadlinePassed) return;
+  /* Serialize with any in-flight save before mutating, then mark
+     the board speculative until its save lands or it is restored. */
+  while (sending && Date.now() - sendStartedAt < 12_000) {
+    await new Promise((r) => window.setTimeout(r, 100));
+  }
+  if (sending || appliedVersion !== view.version) return;
   driverApplying = true;
+  speculativeRestorePending = true;
   try {
     const appliedIds: number[] = [];
     const newEvents: OnlineEvent[] = [];
@@ -2222,7 +2257,12 @@ async function driverWork(view: RoomView): Promise<void> {
     return;
   }
   if (!driverViewReady && view.battle == null) return; /* wait for full copy */
+  while (sending && Date.now() - sendStartedAt < 12_000) {
+    await new Promise((r) => window.setTimeout(r, 100));
+  }
+  if (sending || appliedVersion !== view.version) return;
   driverApplying = true;
+  speculativeRestorePending = true;
   try {
     const appliedIds: number[] = [];
     const newEvents: OnlineEvent[] = [];

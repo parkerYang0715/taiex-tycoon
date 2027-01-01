@@ -997,7 +997,17 @@ async function recordBattle(
      claim below still switches rooms.version from the base
      version, so exactly one record wins; orphans are removed
      later by the superseded-version sweep. */
-  let newVersion = room.version + 1;
+  /* Allocate above the highest stored version, however many
+     unclaimed orphans sit there: starting at base+1 and probing
+     a few versions let five orphans block every valid save,
+     because cleanup only runs after a successful claim. */
+  const [highest] = await db
+    .select({
+      maxVersion: sql<number>`COALESCE(MAX(${schema.roomBattle.stateVersion}), 0)`,
+    })
+    .from(schema.roomBattle)
+    .where(eq(schema.roomBattle.roomCode, args.code));
+  let newVersion = Math.max(room.version, highest?.maxVersion ?? 0) + 1;
   const buildRecord = (version: number) => {
   const battleStatements = battleVersionStatements(
     ctx, args.code, version, incoming);
