@@ -1,7 +1,7 @@
 /* Connection architecture diagram for Dominate TW Stock Online.
  *
  * A read-only explainer opened from the setup screen (and the
- * online panel) so the room / driver / polling design can be
+ * online panel) so the room / server / polling design can be
  * reviewed on any device without joining a room. It renders
  * static bilingual markup only: no room state, no requests.
  * The header / top panel also download the same design as a
@@ -320,7 +320,7 @@ export function initArchitecture(): void {
     btn.type = "button";
     btn.id = id;
     btn.className = "arch-entry-btn";
-    btn.innerHTML = b("連線架構圖：房間／driver／輪詢怎麼運作", "Connection architecture: rooms / driver / polling");
+    btn.innerHTML = b("連線架構圖：房間／伺服器／輪詢怎麼運作", "Connection architecture: rooms / server / polling");
     btn.addEventListener("click", openArchitecture);
     return btn;
   };
