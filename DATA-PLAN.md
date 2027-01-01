@@ -3,8 +3,10 @@
 ## Modes
 - Same-device 2–8 players and 1v1 vs CPU: local only, restart on refresh.
 - Online: 4-digit room code, max 6 players + 1 spectator screen per room,
-  max 25 rooms at once. All modes share one game engine; online adds rooms,
-  sync, secrecy, and deadlines only.
+  max 25 rooms at once. Same-device / vs-CPU run the engine on the
+  device. Online rooms run that same engine on the server: the server
+  generates each month, applies player operations, and every device
+  shows the published board.
 - No external data: prices, news, roles, and balance numbers are built in.
 
 ## Online flow
@@ -12,8 +14,8 @@
   +60 s host init grace), battle 2 h. Expired rooms dissolve and free slots.
 - Simultaneous monthly turns on a 2-minute server-stamped clock. Moves
   (trade / special / done / interaction card) are typed rows in a queue;
-  the elected driver device applies them in server-time order and publishes
-  a new battle version; everyone polls and applies it.
+  the server applies them in server-time order and publishes a new
+  battle version; everyone polls and shows it.
 - Visible actions play back as a 3-second animation queue, in arrival order.
   Done is irreversible; a successful special action auto-completes the month.
 - Timeout: unfinished players auto-buy the high-dividend ETF with 10% of

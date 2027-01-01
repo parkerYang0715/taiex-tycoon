@@ -1,18 +1,16 @@
 /* Online multiplayer layer for Dominate TW Stock.
  *
- * The original game engine (game/engine.js) runs on every device.
- * This layer adds:
+ * Same-device play still runs the engine on the device. Online
+ * play shows the board the server generates and updates:
  *  - main-menu online mode: create room (player host or TV spectator
  *    host) / join by 4-digit code as player or spectator
  *  - lobby + first-come role picking with lock / random-lock
  *  - SIMULTANEOUS monthly turns: every player acts at once on their
  *    own device under a 2-minute month clock. Actions (trade /
  *    special / done) are submitted as typed turn moves (fixed
- *    fields only); the elected driver
- *    device (host while fresh, else lowest-seat fresh player)
- *    applies them to the shared state in server timestamp order —
- *    chip-pool impact follows action order — and records one
- *    versioned battle per batch. Everyone polls and applies.
+ *    fields only). The server applies them in timestamp order,
+ *    publishes the next battle version, and every device polls
+ *    and shows that board.
  *  - live feed queue: every visible operation — others' trades,
  *    specials and timeout auto-buys, plus my own trade result and
  *    special — plays one at a time in arrival order, each a full
@@ -101,9 +99,6 @@ let roomVersion = -1;
 let localInitBaseVersion: number | null = null;
 let lastSentSig = "";
 let sending = false;
-let sendPromise: Promise<boolean> | null = null; /* in-flight record,
-   so a forced save / driver mutation can wait for it instead of
-   racing it (serialize mutation and saving) */
 let onlineModeSelected = false;
 let selectedRole: string | null = null;
 let seenEventIds = new Set<string>();
@@ -130,8 +125,6 @@ let ownSpecialResult: string | null = null;
 /* Settle/win screen that arrived while the queue was still
    playing: shown the moment the last operation finishes. */
 let deferredScreen: "settle" | "win" | null = null;
-let settling = false;
-let driverApplying = false;
 /* All-done watchdog: when every player has pressed done, settlement
    must follow as soon as the animation queue drains. If the flag /
    queue / settler chain wedges (all-done battle without
@@ -207,8 +200,6 @@ const REMIND_MS = 60_000; /* warn everyone in the last minute */
 const FINAL_MS = 10_000; /* force-settle in the last ten seconds */
 const STALE_MS = 8_000; /* host silent this long -> settler election */
 let lastPollAt = 0;
-let finalSettleDone = false;
-let finalSendDone = false;
 let settleLeaveArmed = false;
 let returnCodeRevealUntil = 0; /* return code shown by default on a
    player's own phone (room 1952: masked + small meant nobody noted
@@ -486,7 +477,9 @@ function canAdvanceMonth(): boolean {
    queued moves queued for the next poll — never mutate first and
    hope the save serializes behind another record. */
 function canMutateBattle(): boolean {
-  return !sending && !driverApplying && !settling && screenMatchesRoom();
+  /* Online boards are updated on the server; this device only
+     shows the published battle and submits moves. */
+  return false;
 }
 function allPlayersDone(g: GameState | null | undefined): boolean {
   return !!g && Array.isArray(g.players) && g.players.length >= 2 &&
@@ -2183,175 +2176,12 @@ function submitInteract(targetSeat: number | null): void {
    choices in server order, CPU-resolve offline/left holders at
    once, and auto-resolve anyone still choosing at the 60s
    deadline (talisman kept, expo invites the richest other). */
-async function driverInteractWork(view: RoomView): Promise<void> {
-  let g = game.G;
-  if (!seatInfo || !g || !g.interact || driverApplying) return;
-  /* Never apply queued choices to a mismatched local battle: show
-     the room version first (pollRoom does), then drive. A
-     speculative board awaiting restore is mismatched too. */
-  if (!canMutateBattle() || appliedVersion !== view.version) return;
-  const boardMonth = g.month;
-  const moves = view.pendingMoves.filter(
-    (i) => i.month === boardMonth && i.kind === "interact");
-  const deadlinePassed = g.interact.deadlineAt != null &&
-    Date.now() + serverOffsetMs > g.interact.deadlineAt;
-  const offlineHolders = g.interact.draws
-    .filter((d) => !d.resolved && !moves.some((i) => i.seat === d.seat))
-    .filter((d) => {
-      const rp = view.players.find((x) => x.seat === d.seat);
-      return rp != null && (rp.left || !rp.online);
-    })
-    .map((d) => d.seat);
-  if (!moves.length && !offlineHolders.length && !deadlinePassed) return;
-  driverApplying = true;
-  try {
-    speculativeRestorePending = true;
-    const appliedIds: number[] = [];
-    const newEvents: OnlineEvent[] = [];
-    for (const move of moves) {
-      const evs = game.applyOnlineMove(move.seat, "interact", {
-        interactTargetSeat: move.interactTargetSeat ?? null,
-      });
-      for (const ev of evs) {
-        ev.moveId = move.id;
-        newEvents.push(ev);
-      }
-      appliedIds.push(move.id);
-      if (g.winner) break;
-    }
-    if (!g.winner) {
-      for (const seat of offlineHolders) {
-        const ev = game.cpuResolveInteract(seat);
-        if (ev) newEvents.push(ev);
-        if (g.winner) break;
-      }
-    }
-    if (!g.winner && deadlinePassed && g.interact) {
-      for (const d of g.interact.draws.filter((x) => !x.resolved)) {
-        const target = game.autoInteractTarget(d.seat, false);
-        if (target === undefined) continue;
-        const ev = game.resolveInteract(d.seat, target);
-        if (ev) newEvents.push(ev);
-        if (g.winner) break;
-      }
-    }
-    if (!newEvents.length && !appliedIds.length) return;
-    const now = Date.now() + serverOffsetMs;
-    newEvents.forEach((ev, i) => {
-      ev.id = `ev-${now}-${i}-${Math.random().toString(36).slice(2, 8)}`;
-      ev.ts = now;
-    });
-    g.onlineEvents = [...(g.onlineEvents ?? []), ...newEvents].slice(-40);
-    if (g.settleDisplay) {
-      game.renderSettleScreen(g.settleDisplay.moveRows, g.settleDisplay.playerCards);
-    }
-    const ok = await publishMutatedBattle(appliedIds);
-    if (ok) {
-      processEvents(g);
-      updateBar();
-    }
-  } finally {
-    driverApplying = false;
-  }
+async function driverInteractWork(_view: RoomView): Promise<void> {
+  /* Interaction choices are applied on the server. */
 }
 
-async function driverWork(view: RoomView): Promise<void> {
-  let g = game.G;
-  if (!seatInfo || !g || g.mode !== "online" || driverApplying) return;
-  if (!view.isDriver || view.phase !== "playing") return;
-  /* The driver applies queued moves to the shared battle only.
-     If this device has not shown the current server version
-     (mismatched local month 1 / reclaim / stale foreground tab),
-     applying moves here and sending would revert everyone
-     else's trades and done flags — show first, then drive; the
-     moves stay queued server-side meanwhile. A speculative
-     board awaiting restore is not the shared battle either. */
-  if (!canMutateBattle() || appliedVersion !== view.version) return;
-  const rem = remainingMs();
-  if (rem != null && rem <= 20_000) return; /* final settlement imminent */
-  if (visibleScreen() === "settle" && game.interactPending()) {
-    await driverInteractWork(view);
-    return;
-  }
-  if (visibleScreen() !== "game" || g.pendingSettle || g.winner) return;
-  const monthRem = monthRemainingMs(g);
-  const expired = monthRem != null && monthRem <= 0;
-  const board = g;
-  const moves = view.pendingMoves.filter((i) => i.month === board.month);
-  const offlineSeats = view.players.filter((rp) => {
-    const p = board.players[rp.seat];
-    return p && !p.done && (rp.left || !rp.online) &&
-      !moves.some((i) => i.seat === rp.seat);
-  }).map((rp) => rp.seat);
-  if (!moves.length && !expired && !offlineSeats.length) {
-    /* All-done state reached without pendingSettle (e.g. an
-       optimistic interval push landed the last done flag, or a
-       stale-push revert dropped the flag) and no moves remain:
-       flip it here, or nobody ever settles until the clock ends. */
-    if (allPlayersDone(g) && !g.pendingSettle) {
-      driverApplying = true;
-      try {
-        speculativeRestorePending = true;
-        g.pendingSettle = true;
-        game.renderGame();
-        if (await publishMutatedBattle()) void maybeSettle();
-      } finally {
-        driverApplying = false;
-      }
-    }
-    return;
-  }
-  if (!driverViewReady && view.battle == null) return; /* wait for full copy */
-  driverApplying = true;
-  try {
-    speculativeRestorePending = true;
-    const appliedIds: number[] = [];
-    const newEvents: OnlineEvent[] = [];
-    for (const move of moves) {
-      const evs = game.applyOnlineMove(move.seat, move.kind, {
-        tradeSide: move.tradeSide ?? undefined,
-        stockCode: move.stockCode ?? undefined,
-        tradeAmountNtd: move.tradeAmountNtd ?? undefined,
-        closeAll: move.closeAll,
-        specialActionId: move.specialActionId ?? undefined,
-        interactTargetSeat: move.interactTargetSeat ?? null,
-      });
-      for (const ev of evs) {
-        ev.moveId = move.id;
-        newEvents.push(ev);
-      }
-      appliedIds.push(move.id);
-      if (g.winner) break;
-    }
-    if (!g.winner && expired) {
-      for (let seat = 0; seat < g.players.length; seat++) {
-        newEvents.push(...game.applyOnlineTimeout(seat));
-        if (g.winner) break;
-      }
-    } else if (!g.winner) {
-      for (const seat of offlineSeats) {
-        newEvents.push(...game.cpuDriveOnline(seat));
-        if (g.winner) break;
-      }
-    }
-    if (!newEvents.length && !appliedIds.length) return;
-    const now = Date.now() + serverOffsetMs;
-    newEvents.forEach((ev, i) => {
-      ev.id = `ev-${now}-${i}-${Math.random().toString(36).slice(2, 8)}`;
-      ev.ts = now;
-    });
-    g.onlineEvents = [...(g.onlineEvents ?? []), ...newEvents].slice(-40);
-    if (!g.winner && g.players.every((p) => p.done)) g.pendingSettle = true;
-    game.renderGame();
-    const ok = await publishMutatedBattle(appliedIds);
-    if (ok) {
-      processEvents(g);
-      updateBar();
-      void maybeSettle();
-    }
-  } finally {
-    driverApplying = false;
-  }
+async function driverWork(_view: RoomView): Promise<void> {
+  /* Queued moves are applied on the server. */
 }
 
 /* ---------- polling / takeover / settle ---------- */
@@ -2504,8 +2334,6 @@ async function pollRoom(forceApply = false): Promise<void> {
       appliedVersion = -1;
       speculativeRestorePending = false;
       localInitBaseVersion = null;
-      finalSettleDone = false;
-      finalSendDone = false;
       seenEventIds.clear();
       clearEventQueue();
       pendingMove = null;
@@ -2513,40 +2341,14 @@ async function pollRoom(forceApply = false): Promise<void> {
       driverViewReady = false;
       lastSentSig = "";
     }
-    /* Everyone locked: the battle is starting, but no device
-       shows a playable board until the server confirms the one
-       recorded battle. The designated recorder retries its
-       record below; everyone else waits on this screen and
-       shows the recorded battle when it lands. */
+    /* Everyone locked: the server generates month 1. Every
+       device waits on this screen and shows the published
+       battle when the next poll returns it. */
     showLobby();
     renderLobby();
     if (view.phase === "picking" && view.players.length >= 2 &&
         view.players.every((p) => p.locked)) {
-      if ((!game.G || game.G.mode !== "online") && canInitOnline(view)) {
-        /* No room battle exists while picking, so the
-           elected initializer (host, or rescue guest when the host
-           record has not landed) generates month 1. Whoever's
-           record lands first wins; the other side shows it. */
-        initOnlineGame(view);
-      } else if (game.G && game.G.mode === "online" &&
-          localInitBaseVersion != null && canInitOnline(view) &&
-          (game.G.players.length !== view.players.length ||
-            view.players.some((p, i) =>
-              game.G!.players[i]?.name !== p.name ||
-              game.G!.players[i]?.roleId !== p.roleId))) {
-        /* Roster changed after this device initialized (a locked
-           player left): the screen can never record
-           (bad_state), so rebuild month 1 from the live roster
-           instead of retrying a doomed record until dissolution. */
-        initOnlineGame(view);
-      } else if (game.G && game.G.mode === "online" &&
-          localInitBaseVersion != null && canInitOnline(view)) {
-        /* Init push may have failed (transient): retry the same
-           generated month 1 instead of waiting for dissolution. If
-           the other side's init landed meanwhile, the record is
-           rejected and this device shows the winning battle. */
-        void sendBattleUpdate(true);
-      }
+      forceBattleFetch = true;
     }
   } else if (view.phase === "playing" || view.phase === "finished") {
     /* The shared battle is live server-side. This device is caught up
@@ -2602,43 +2404,11 @@ async function pollRoom(forceApply = false): Promise<void> {
   updateBar();
   updateTimeoutBanner();
   flushPendingSpecial();
-  void maybeFinalSettle();
-  void maybeSettle();
-  void driverWork(view);
 }
 
 async function maybeSettle(): Promise<void> {
-  const g = game.G;
-  if (!seatInfo || !g || g.mode !== "online") return;
-  if (!canMutateBattle()) return; /* show the shared battle first */
-  let watchdogFlip = false;
-  if (!g.pendingSettle) {
-    /* Watchdog path: everyone done for a while but the flag never
-       landed — settle anyway (queue drain still respected below). */
-    if (!(allPlayersDone(g) && allDoneSince &&
-        Date.now() - allDoneSince > ALL_DONE_FORCE_MS)) return;
-    watchdogFlip = true;
-  }
-  /* Everyone is done, but operations are still playing their 3s
-     slots on this device: settlement enters only after the last
-     one finishes (onQueueDrained calls back here). Other devices
-     hold the settle screen behind their own queues the same way. */
-  if (queueBusy() || deferredScreen) return;
-  if (!canSettle()) return;
-  if (!g.moves) return; /* waiting for secret reveal via poll */
-  settling = true;
-  speculativeRestorePending = true;
-  try {
-    if (watchdogFlip) g.pendingSettle = true;
-    game.settleMonth();
-    /* OnlyFans reveal first, then the interaction-card draw. */
-    game.playOnlyfansRevealAnim(() => {
-      if (g.interact && g.interact.month === g.month) game.playInteractDrawAnim();
-    });
-    await publishMutatedBattle();
-  } finally {
-    settling = false;
-  }
+  /* Settlement runs on the server; this device shows the
+     published settle screen after its animation queue drains. */
 }
 
 /* ---------- game init (host device) ---------- */
@@ -2821,8 +2591,6 @@ function enterRoom(s: SeatInfo): void {
   /* Players see their return code right away so they can note it;
      the public TV/spectator screen keeps it masked. */
   returnCodeRevealUntil = s.isSpectator ? 0 : Date.now() + 2 * 60 * 60 * 1000;
-  finalSettleDone = false;
-  finalSendDone = false;
   /* Entering (join / reclaim / return) always shows the server
      battle: drop any local copy from a previous seat or visit so
      reclaim can never generate or keep a mismatched month 1. The
@@ -2868,8 +2636,6 @@ function exitToMenu(msg = "", keepRecovery = false): void {
   const returnEl = $("onlineReturnCode") as HTMLInputElement | null;
   if (returnEl) returnEl.value = "";
   if (keepRecovery) onlineModeSelected = true;
-  finalSettleDone = false;
-  finalSendDone = false;
   $("timeoutBanner")?.classList.add("hidden");
   pendingMove = null;
   queuedSubmit = null;
@@ -3108,49 +2874,7 @@ function updateTimeoutBanner(): void {
    Settle screen: declare the winner directly. Lobby/picking has
    nothing to settle; the room simply releases. */
 async function maybeFinalSettle(): Promise<void> {
-  if (!seatInfo || !room) return;
-  const rem = remainingMs();
-  if (rem == null || rem > FINAL_MS) return;
-  const g = game.G;
-  if (room.phase !== "playing" || !g || g.mode !== "online") return;
-  if (!canMutateBattle() && !(g as Record<string, unknown>).finalSettled) return;
-  if ((g as Record<string, unknown>).finalSettled) {
-    /* Settled locally; retry the push until the server takes it
-       (a stale overwrite clears finalSettled and we re-settle). */
-    if (!finalSendDone && finalSettler() && !sending && !driverApplying) {
-      const before = appliedVersion;
-      await publishMutatedBattle();
-      if (appliedVersion > before) finalSendDone = true;
-    }
-    return;
-  }
-  if (g.winner || finalSettleDone) return;
-  if (!finalSettler()) return;
-  const screen = visibleScreen();
-  if (screen === "game" && !g.moves) return; /* wait for T-20s reveal */
-  /* Battle clock beats the animation queue: the room is about to
-     release, so queued slots are dropped and settlement is now. */
-  clearEventQueue();
-  finalSettleDone = true;
-  settling = true;
-  speculativeRestorePending = true;
-  try {
-    (g as Record<string, unknown>).cpuGeneration =
-      (((g as Record<string, unknown>).cpuGeneration as number) || 0) + 1;
-    if (screen === "game") game.settleMonth();
-    const sorted = [...g.players].sort((a, b) => game.netWorth(b) - game.netWorth(a));
-    g.winner = sorted[0] ?? null;
-    (g as Record<string, unknown>).timeoutFinal = true;
-    (g as Record<string, unknown>).finalSettled = true;
-    g.pendingSettle = false;
-    game.playWinAnim();
-    const before = appliedVersion;
-    await publishMutatedBattle();
-    if (appliedVersion > before) finalSendDone = true;
-  } finally {
-    settling = false;
-  }
-  void pollRoom();
+  /* The server force-settles at T-10s and publishes the win. */
 }
 
 function returnCodeShown(): boolean {
@@ -4129,16 +3853,33 @@ export function initOnline(bridge: GameBridge, roleImgs: Record<string, string>)
     settleLeaveArmed = false;
     void leaveRoom();
   };
-  w.__onlineCanAdvanceMonth = () => canAdvanceMonth() && canMutateBattle();
+  w.__onlineCanAdvanceMonth = () => canAdvanceMonth();
   w.__onlineAfterMonth = () => {
-    precomputeGuruIntel();
-    if (canAdvanceMonth()) hostMonthStartPending = true;
-    /* Month 1 init records through the idempotent init path;
-       every later month start is a mutated board and publishes
-       only through the wrapper (restore on failure). */
-    if (localInitBaseVersion != null) void sendBattleUpdate(true);
-    else void publishMutatedBattle();
+    /* The server starts each month and publishes the board. */
   };
+  $("nextMonthBtn")?.addEventListener("click", (ev) => {
+    if (game.G?.mode !== "online") return;
+    ev.stopImmediatePropagation();
+    ev.preventDefault();
+    if (game.G.winner) {
+      game.playWinAnim();
+      return;
+    }
+    if (game.interactPending()) {
+      game.renderInteractPanel();
+      return;
+    }
+    if (!canAdvanceMonth()) {
+      feedToast(L("⏳ 等房主開始下個月。", "⏳ Waiting for the host to start the next month."));
+      return;
+    }
+    void api.advanceMonth({
+      code: seatInfo!.code,
+      deviceTag: seatInfo!.deviceTag,
+    }).then(() => pollRoom(true)).catch(() => {
+      feedToast(L("⚠️ 下個月尚未開始，稍後再試。", "⚠️ Next month has not started — try again."));
+    });
+  }, true);
   /* Simultaneous-turn submission hooks used by the engine panel. */
   w.__onlinePending = () => pendingMove != null;
   w.__onlineSubmitTrade = (side: string, amount: number, opts: { code?: string; all?: boolean }) =>
@@ -4159,14 +3900,11 @@ export function initOnline(bridge: GameBridge, roleImgs: Record<string, string>)
   window.addEventListener("wheel", noteHumanTouch, { passive: true });
 
   window.setInterval(() => void pollRoom(), 1000);
-  /* The 700ms tick only retries an unconfirmed month-1 init
-     record. It never publishes a mutated board (that would land
-     without applied move ids after a failed save + failed
-     recovery poll); mutated boards publish via the wrapper. */
-  window.setInterval(() => {
-    if (localInitBaseVersion != null) void sendBattleUpdate();
-  }, 700);
   window.setInterval(applyGate, 400);
+  void driverWork;
+  void driverInteractWork;
+  void initOnlineGame;
+  void precomputeGuruIntel;
   /* Background tabs throttle timers; on return, refreshRoom the clock and
      room state immediately instead of showing a frozen countdown. */
   const refreshRoom = () => {
@@ -4180,7 +3918,6 @@ export function initOnline(bridge: GameBridge, roleImgs: Record<string, string>)
        the caught up one. */
     void (async () => {
       await pollRoom(true);
-      if (localInitBaseVersion != null) await sendBattleUpdate(true);
       updateBar();
       updateTimeoutBanner();
       document.querySelectorAll("[data-countdown]").forEach((n) => {

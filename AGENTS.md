@@ -35,15 +35,12 @@ shape that publishes cleanly:
   player selects and long-presses.
 - System font stacks only, zero off-origin traffic, and no
   URL-shaped strings in client code at all.
-- Exactly one device records the initial battle (the host, or the
-  single designated rescue seat if the host is silent / 20s locked);
-  everyone else waits on the picking screen and shows the recorded
-  battle. No device shows a playable board before server confirmation.
-  The init record is the compact `recordInitBattle` (month-1 fields
-  only, server expands defaults) and is idempotent: a retry after a
-  lost response confirms via `alreadyRecorded` / a poll and shows
-  the recorded battle instead of resending a stale-base record.
-  Other battle records strip default-valued fields on the wire.
+- Online play is server-authoritative: once every seat is locked the
+  server generates month 1, applies queued player operations, settles
+  the month, and publishes each new battle version. Every device
+  waits on the picking screen and shows the published battle. No
+  device generates or records the shared board. Same-device / vs-CPU
+  play still runs the engine on the device.
 - Every SQL statement binds at most 90 parameters (the public
   database caps a statement at 100; the sandbox allows far
   more, so an over-cap statement passes every sandbox test and
@@ -78,21 +75,14 @@ shape that publishes cleanly:
   the shared battle is split across the typed `room_battle*`
   tables. Action names and field names describe the game move
   they carry.
-- Host disconnect never stalls settlement: `canAdvanceMonth()`
+- Host disconnect never stalls the next month: `canAdvanceMonth()`
   checks `isHost` first (a connected TV spectator host advances),
-  else the server-elected replacement driver once the host is
-  silent past 8s; the server record allowance mirrors it (host,
-  or host-stale + `electDriver` caller) for settle/win/next-month
-  transitions. Closing the host tab is not a clean Leave.
-- Board mutation only from a caught-up server board with no
-  record/driver/settle work in flight (`canMutateBattle()`);
-  busy work leaves queued moves queued. A mutated board
-  publishes only through `publishMutatedBattle` (carrying
-  applied move ids) — never the 700ms timer, which only
-  retries an unconfirmed month-1 init. Any publish failure
-  keeps `speculativeRestorePending` set and restores the
-  server board before mutating again, even at the same
-  version; polls ask for the full battle while it is set.
+  else the server-elected replacement once the host is silent past
+  8s; `advanceMonth` on the server mirrors that check, then starts
+  the next month and publishes it. Closing the host tab is not a
+  clean Leave.
+- Online devices never mutate the shared board. They submit typed
+  moves and show the battle version the server published.
 - Published battle versions are immutable: a record never
   deletes or overwrites a battle version. New versions allocate
   above `MAX(state_version)` for the room (at least
