@@ -795,13 +795,19 @@ async function recordBattle(
       allowed = iAmHost || hostOffline ||
         (hostStale && me != null && settlerSeat === me.seat);
     } else if (
-      iAmHost &&
+      (iAmHost ||
+        (hostStale &&
+          electDriver(room, players, spectators, now).deviceTag ===
+            args.deviceTag)) &&
       (summary?.screen === "settle" ||
         summary?.screen === "win" ||
         (summary != null && incoming.month > summary.month))
     ) {
-      /* Host month-start / settle-screen transitions only. A
-         blanket host allowance let a stale/frozen host battle
+      /* Host month-start / settle-screen transitions — or the
+         server-elected replacement driver once the host has been
+         silent past 8s (closed tab, not a clean Leave), so the
+         room never stalls on "Waiting for host…" at settlement.
+         A blanket host allowance let a stale/frozen host battle
          overwrite the current player's trades (room 3499). */
       allowed = true;
     } else if (iAmHost && !me && summary?.screen !== "game") allowed = true;
@@ -981,9 +987,20 @@ async function recordBattle(
      every retry, so no battle ever landed. The move updates
      are guarded on the new version existing, so a lost claim
      can never mark moves applied. */
-  const newVersion = room.version + 1;
+  /* Published battle versions are immutable: a record never
+     deletes or overwrites rows at a version another retry may
+     have claimed. If an unclaimed orphan snapshot already sits
+     at base+1 (a record whose claim lost), this record simply
+     allocates the next free version instead of clearing the
+     orphan — clearing it raced a concurrent claim and could
+     leave two different boards under one version number. The
+     claim below still switches rooms.version from the base
+     version, so exactly one record wins; orphans are removed
+     later by the superseded-version sweep. */
+  let newVersion = room.version + 1;
+  const buildRecord = (version: number) => {
   const battleStatements = battleVersionStatements(
-    ctx, args.code, newVersion, incoming);
+    ctx, args.code, version, incoming);
   const claimIndex = battleStatements.length;
   const statements: BatchItem<"sqlite">[] = [
     ...battleStatements,
@@ -1000,7 +1017,7 @@ async function recordBattle(
        sees phase playing on its post-insert re-check and
        removes itself. */
     db.update(schema.rooms)
-      .set({ version: newVersion, phase, expiresAt })
+      .set({ version, phase, expiresAt })
       .where(and(
         eq(schema.rooms.code, args.code),
         eq(schema.rooms.version, args.baseBattleVersion),
@@ -1015,7 +1032,7 @@ async function recordBattle(
         AND id IN (${sql.join(
           args.appliedMoveIds.map((id) => sql`${id}`), sql`, `)})
         AND EXISTS (SELECT 1 FROM rooms
-                    WHERE code = ${args.code} AND version = ${newVersion})
+                    WHERE code = ${args.code} AND version = ${version})
     `));
   }
   if (monthStarted) {
@@ -1025,7 +1042,7 @@ async function recordBattle(
       WHERE room_code = ${args.code} AND applied_at IS NULL
         AND month < ${incoming.month}
         AND EXISTS (SELECT 1 FROM rooms
-                    WHERE code = ${args.code} AND version = ${newVersion})
+                    WHERE code = ${args.code} AND version = ${version})
     `));
   }
   if (me) {
@@ -1044,27 +1061,32 @@ async function recordBattle(
          state_version, error_code, duration_ms, player_count, created_at)
       SELECT ${args.code}, ${me?.seat ?? null}, ${iAmHost ? 1 : 0},
              ${me ? 0 : 1}, 'init_recorded', ${phase},
-             ${newVersion}, NULL, NULL, ${players.length}, ${now}
+             ${version}, NULL, NULL, ${players.length}, ${now}
       WHERE EXISTS (SELECT 1 FROM rooms
-                    WHERE code = ${args.code} AND version = ${newVersion})
+                    WHERE code = ${args.code} AND version = ${version})
     `));
   }
-  const runRecord = async (): Promise<boolean> => {
+  return { statements, claimIndex };
+  };
+  const runRecord = async (version: number): Promise<boolean> => {
+    const { statements, claimIndex } = buildRecord(version);
     const [first, ...rest] = statements;
     if (!first) return false;
     const results = await db.batch([first, ...rest]) as unknown[];
     const claimed = results[claimIndex] as { version: number }[] | undefined;
     return !!claimed?.length;
   };
-  let claimed: boolean;
+  let claimed = false;
+  for (let attempt = 0; attempt < 5; attempt++) {
   try {
-    claimed = await runRecord();
+    claimed = await runRecord(newVersion);
+    break;
   } catch {
     /* The batch threw. Three cases: a concurrent record already
        claimed this version (report stale, never delete its
        rows); an orphan version from a crashed record blocks
        the inserts (its summary row exists while the room is
-       still on the base version — clear it and retry once);
+       still on the base version — allocate the next version);
        or the write itself was refused (report record_failed).
        Never rethrow: a thrown record reads on the sender as
        outcome-unknown (409), so it retries blind and the room
@@ -1078,30 +1100,27 @@ async function recordBattle(
     const orphan = await loadBattleSummary(ctx, args.code, newVersion)
       .catch(() => null);
     if (!orphan) return rejectInit("record_failed");
-    try {
-      await deleteBattleVersion(ctx, args.code, newVersion);
-      claimed = await runRecord();
-    } catch {
-      return rejectInit("record_failed");
-    }
+    /* Orphan snapshot at this version: leave it untouched
+       (immutable) and allocate the next version. */
+    newVersion++;
+    if (attempt === 4) return rejectInit("record_failed");
+  }
   }
   if (!claimed) {
     /* The version switch matched no room row: a concurrent
-       record moved first. Our rows at newVersion are orphans
-       only when the room has moved past them; remove those,
-       never the current version's rows. */
+       record moved first. Our rows at newVersion stay as an
+       unclaimed orphan — never deleted here, because a racing
+       retry may have claimed that version between any check
+       and a delete. The superseded sweep removes orphans
+       once a newer version is current. */
     const check = await loadRoom(ctx, args.code).catch(() => null);
-    if (!check || check.version > newVersion) {
-      await deleteBattleVersion(ctx, args.code, newVersion)
-        .catch(() => undefined);
-    }
     return { ok: false, error: "stale", version: check?.version ?? room.version, monthDeadlineAt: null, interactDeadlineAt: null };
   }
   /* Superseded-version sweep every 4th record instead of
      every record: readers only ever see rooms.version, so
      keeping a few old versions briefly is harmless and the
      20-table delete stays off the hot path. */
-  if (newVersion % 4 === 0) {
+  if (newVersion % 4 === 0 || newVersion > room.version + 1) {
     /* Housekeeping only: the record has landed, so a sweep
        failure must never turn it into an outcome-unknown. */
     await deleteOlderBattleVersions(ctx, args.code, newVersion)

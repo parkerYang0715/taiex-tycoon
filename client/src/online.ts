@@ -171,6 +171,13 @@ let queuedSubmit: {
    the host's. In-month state is recorded only by the elected
    driver after applying queued moves. */
 let hostMonthStartPending = false;
+/* This device mutated its local board (driver applying queued
+   moves, settler, month start) and the save did not land. The
+   local board is speculative until the server copy is shown
+   again — even at the same version, where the version check
+   alone would call this screen caught up and the next driver
+   pass would apply the same queued move a second time. */
+let speculativeRestorePending = false;
 let lastSendErrorAt = 0; /* throttle init-record failure toasts */
 let lastSendFailAt = 0; /* backoff after a failed record: the 700ms
    tick must not hammer a failing init record (and a poll storm
@@ -439,9 +446,23 @@ function canSettle(): boolean {
    queued moves, settle, or submit its own actions. */
 function screenMatchesRoom(): boolean {
   return game.G?.mode === "online" &&
+    !speculativeRestorePending &&
     localInitBaseVersion == null &&
     appliedVersion >= 0 &&
     appliedVersion === roomVersion;
+}
+/* Who may advance from settlement into the next month: the host,
+   or — once the host has been silent past the 8s driver-election
+   staleness (tab closed, not a clean Leave) — the server-elected
+   replacement driver. The server mirrors this for record rights;
+   without it every remaining player sat on "Waiting for host…"
+   even though a replacement driver was already elected. */
+function canAdvanceMonth(): boolean {
+  if (!seatInfo || seatInfo.isSpectator) return false;
+  if (seatInfo.isHost) return true;
+  if (!room || !room.isDriver) return false;
+  const elapsed = Date.now() - lastPollAt;
+  return room.hostLastSeenAgoMs + elapsed > STALE_MS;
 }
 function allPlayersDone(g: GameState | null | undefined): boolean {
   return !!g && Array.isArray(g.players) && g.players.length >= 2 &&
@@ -1298,6 +1319,7 @@ async function sendBattleUpdate(force = false, appliedMoveIds?: number[]): Promi
       appliedVersion = res.version;
       roomVersion = res.version;
       localInitBaseVersion = null;
+      speculativeRestorePending = false;
       lastSentSig = sig;
       hostMonthStartPending = false;
       /* Server-stamped clocks: the sender's own copy carries no
@@ -1352,6 +1374,12 @@ async function sendBattleUpdate(force = false, appliedMoveIds?: number[]): Promi
          playing its own mismatched one. Queued moves stay unapplied
          server-side and the driver re-applies them after showing. */
       if (res.version > roomVersion) roomVersion = res.version;
+      /* The local board may carry mutations this save did not
+         land (driver applied a queued move, then the record was
+         refused at the same version). Discard it: the forced
+         poll below must show the server copy even when the
+         version is unchanged, or the move applies twice. */
+      if (!wasInit) speculativeRestorePending = true;
       if (room?.phase === "picking" &&
           Date.now() - lastSendErrorAt > 10_000) {
         lastSendErrorAt = Date.now();
@@ -1388,6 +1416,17 @@ async function sendBattleUpdate(force = false, appliedMoveIds?: number[]): Promi
         errorCode: flowErrorCode(e),
         durationMs: Date.now() - sendStartedAt,
       });
+    } else {
+      /* Same discard as a refused save: the response may have
+         been lost after landing (poll then shows the newer
+         version) or the save never landed (poll must restore
+         the server copy at the same version). Either way the
+         speculative local board never drives another move. */
+      speculativeRestorePending = true;
+      forceBattleFetch = true;
+      await pollRoom(true);
+      if (!seatInfo || seatInfo.code !== sendCode ||
+          seatInfo.deviceTag !== sendTag) return false;
     }
     if (room?.phase === "picking" &&
         Date.now() - lastSendErrorAt > 10_000) {
@@ -1464,6 +1503,7 @@ function applyRoomBattle(view: RoomView): void {
   appliedVersion = view.version;
   roomVersion = view.version;
   localInitBaseVersion = null;
+  speculativeRestorePending = false;
   driverViewReady = view.isDriver;
   const battle = serializeBattle();
   if (battle) lastSentSig = battleSignature(battle);
@@ -2382,6 +2422,7 @@ async function pollRoom(forceApply = false): Promise<void> {
          shown) fresh — never carried into the new picking. */
       game.G = null;
       appliedVersion = -1;
+      speculativeRestorePending = false;
       localInitBaseVersion = null;
       finalSettleDone = false;
       finalSendDone = false;
@@ -3582,9 +3623,14 @@ function applyGate(): void {
       nextBtn.disabled = true;
       nextBtn.textContent = L("🎴 互動卡選擇中…", "🎴 Interaction cards…");
     } else {
-      nextBtn.disabled = !(seatInfo.isHost || winner);
-      if (!seatInfo.isHost && !winner) {
+      /* Host, or the elected replacement driver once the host
+         is stale (closed tab): either may advance the month. */
+      const canAdvance = canAdvanceMonth();
+      nextBtn.disabled = !(canAdvance || winner);
+      if (!canAdvance && !winner) {
         nextBtn.textContent = L("等房主進下個月…", "Waiting for host…");
+      } else if (!winner && g) {
+        nextBtn.textContent = L(`第 ${g.month + 1} 個月 →`, `Month ${g.month + 1} →`);
       }
     }
   }
@@ -3993,7 +4039,7 @@ export function initOnline(bridge: GameBridge, roleImgs: Record<string, string>)
   };
   w.__onlineAfterMonth = () => {
     precomputeGuruIntel();
-    if (seatInfo?.isHost) hostMonthStartPending = true;
+    if (canAdvanceMonth()) hostMonthStartPending = true;
     void sendBattleUpdate(true);
   };
   /* Simultaneous-turn submission hooks used by the engine panel. */
