@@ -2321,7 +2321,11 @@ export const Actions = {
             AND room_battle.winner_seat IS NULL
             ${interactMove
               ? sql`AND room_battle.screen = 'settle'
-                    AND room_battle.interact_month = ${args.month}`
+                    AND room_battle.interact_month = ${args.month}
+                    AND EXISTS (SELECT 1 FROM room_battle_interact_draws
+                      WHERE room_code = rooms.code
+                        AND state_version = rooms.version
+                        AND seat = ${me.seat} AND resolved = 0)`
               : sql`AND room_battle.screen = 'game'
                     AND room_battle.pending_settle = 0
                     AND (room_battle.month_deadline_at IS NULL
