@@ -78,6 +78,30 @@ shape that publishes cleanly:
   the shared battle is split across the typed `room_battle*`
   tables. Action names and field names describe the game move
   they carry.
+- Host disconnect never stalls settlement: `canAdvanceMonth()`
+  checks `isHost` first (a connected TV spectator host advances),
+  else the server-elected replacement driver once the host is
+  silent past 8s; the server record allowance mirrors it (host,
+  or host-stale + `electDriver` caller) for settle/win/next-month
+  transitions. Closing the host tab is not a clean Leave.
+- A driver marks its board speculative BEFORE mutating it
+  (`speculativeRestorePending`, driverWork/driverInteractWork,
+  after waiting out any in-flight save); while set,
+  `screenMatchesRoom()` is false (no submit/drive/settle) and
+  only the forced save publishing that board may record. A
+  refused, thrown/lost, or writer-gate-blocked save keeps the
+  flag and force-polls the server copy back on screen, even at
+  the same version, so a queued move never applies twice.
+  Forced saves wait for an in-flight record instead of returning
+  early; polls never restore over a speculative save in flight.
+- Published battle versions are immutable: a record never
+  deletes or overwrites a battle version. New versions allocate
+  above `MAX(state_version)` for the room (at least
+  `room.version + 1`), so any number of unclaimed orphans cannot
+  block saves; the claim still switches `rooms.version` from
+  the base version (exactly one winner), a lost claim leaves an
+  orphan, and the superseded sweep cleans older versions after
+  a successful claim.
 - Docs and comments describe the current design in plain game
   terms; they do not catalogue removed features or name browser
   facilities the client does not use.

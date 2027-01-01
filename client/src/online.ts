@@ -101,6 +101,9 @@ let roomVersion = -1;
 let localInitBaseVersion: number | null = null;
 let lastSentSig = "";
 let sending = false;
+let sendPromise: Promise<boolean> | null = null; /* in-flight record,
+   so a forced save / driver mutation can wait for it instead of
+   racing it (serialize mutation and saving) */
 let onlineModeSelected = false;
 let selectedRole: string | null = null;
 let seenEventIds = new Set<string>();
@@ -172,12 +175,22 @@ let queuedSubmit: {
    driver after applying queued moves. */
 let hostMonthStartPending = false;
 /* This device mutated its local board (driver applying queued
-   moves, settler, month start) and the save did not land. The
-   local board is speculative until the server copy is shown
-   again — even at the same version, where the version check
+   moves, settler, month start) and the save has not landed yet.
+   Set BEFORE the mutation, cleared only by a successful save or
+   by showing the server copy again. While it is set the local
+   board is speculative: screenMatchesRoom() is false (no submit /
+   drive / settle), because at the same version the version check
    alone would call this screen caught up and the next driver
-   pass would apply the same queued move a second time. */
+   pass would apply the same queued move a second time. The one
+   exception is the forced save that publishes the speculative
+   board itself (see sendBattleUpdateOnce). */
 let speculativeRestorePending = false;
+/* A save publishing the speculative board is in flight: polls
+   must not restore the server copy over it mid-save (the save
+   then lands on a screen that no longer shows it, at the new
+   version, and the stale board would look caught up). Cleared
+   before the failure-path restore poll. */
+let speculativeSaveInFlight = false;
 let lastSendErrorAt = 0; /* throttle init-record failure toasts */
 let lastSendFailAt = 0; /* backoff after a failed record: the 700ms
    tick must not hammer a failing init record (and a poll storm
@@ -451,17 +464,17 @@ function screenMatchesRoom(): boolean {
     appliedVersion >= 0 &&
     appliedVersion === roomVersion;
 }
-/* Who may advance from settlement into the next month: the host,
-   or — once the host has been silent past the 8s driver-election
-   staleness (tab closed, not a clean Leave) — the server-elected
-   replacement driver. The server mirrors this for record rights;
-   without it every remaining player sat on "Waiting for host…"
-   even though a replacement driver was already elected. */
+/* Who may advance from settlement into the next month: the host
+   first — a TV spectator host is both spectator and host, and
+   while it stays connected no player takes over, so it must be
+   able to advance — or, once the host has been silent past the
+   8s driver-election staleness (tab closed, not a clean Leave,
+   which transfers ownership), the server-elected replacement
+   driver. The server mirrors this for record rights; without it
+   every remaining player sat on "Waiting for host…" even though
+   a replacement driver was already elected. */
 function canAdvanceMonth(): boolean {
   if (!seatInfo) return false;
-  /* Host first: a TV host is both spectator and host, and it
-     advances the month while connected. Only non-host
-     spectators are excluded below. */
   if (seatInfo.isHost) return true;
   if (seatInfo.isSpectator) return false;
   if (!room || !room.isDriver) return false;
@@ -1189,28 +1202,48 @@ function restoreBattle(
 
 /* ---------- record / apply ---------- */
 
+/* Wait for any in-flight record to finish (unless it is wedged
+   past the 12s background-tab limit, where the existing wedge
+   recovery supersedes it). Board mutation and saving are
+   serialized through this: a driver that mutated while another
+   save was in flight, then had its own save bounce off the busy
+   check, left the mutation on screen with the move still queued
+   server-side — the same-version refresh then kept the mutated
+   board and the move applied a second time. */
+async function waitForSendIdle(): Promise<void> {
+  while (sending && Date.now() - sendStartedAt < 12_000) {
+    const p = sendPromise;
+    if (p) {
+      try { await p; } catch { /* the send reports itself */ }
+    } else {
+      await new Promise((r) => window.setTimeout(r, 50));
+    }
+  }
+}
+
 async function sendBattleUpdate(force = false, appliedMoveIds?: number[]): Promise<boolean> {
+  if (sending) {
+    /* The 700ms tick (non-force) simply skips a busy record. A
+       forced save — driver publishing applied moves, settler,
+       month start — waits for the in-flight record instead of
+       returning early and stranding its mutation unpublished. */
+    if (!force) return false;
+    await waitForSendIdle();
+  }
+  const p = sendBattleUpdateOnce(force, appliedMoveIds);
+  sendPromise = p;
+  try {
+    return await p;
+  } finally {
+    if (sendPromise === p) sendPromise = null;
+  }
+}
+
+async function sendBattleUpdateOnce(force = false, appliedMoveIds?: number[]): Promise<boolean> {
   if (!seatInfo || !room) return false;
   /* A record wedged by background-tab timer throttling must not
      block every retry forever (host in month 1, guest stranded). */
-  if (sending && force) {
-    /* Serialize mutation + saving: a forced save (driver applied
-       queued moves) waits for the in-flight record instead of
-       returning early and leaving a mutated board unpublished
-       while its move stays queued. */
-    const waitStart = Date.now();
-    while (sending && Date.now() - waitStart < 12_000) {
-      await new Promise((r) => window.setTimeout(r, 100));
-    }
-    if (sending) {
-      if (speculativeRestorePending) {
-        forceBattleFetch = true;
-        await pollRoom(true);
-      }
-      return false;
-    }
-    if (!seatInfo || !room) return false;
-  } else if (sending && Date.now() - sendStartedAt < 12_000) return false;
+  if (sending && Date.now() - sendStartedAt < 12_000) return false;
   /* Settlement screen held behind the animation queue: this
      device must not record anything until it shows. */
   if (deferredScreen) return false;
@@ -1250,8 +1283,17 @@ async function sendBattleUpdate(force = false, appliedMoveIds?: number[]): Promi
     }
     return false;
   }
-  if (!isLocalInit && !screenMatchesRoom() &&
-      !(speculativeRestorePending && appliedVersion === roomVersion)) {
+  /* Speculative board (driver applied queued moves locally, save
+     not landed): screenMatchesRoom() is false, but the forced
+     save that publishes exactly that board must go through while
+     its base is still the room version. The non-force tick never
+     publishes it (it would land without the applied-move ids)
+     and never triggers a restore poll mid-save either. */
+  const speculativePublish = force && speculativeRestorePending &&
+    localInitBaseVersion == null &&
+    appliedVersion >= 0 && appliedVersion === roomVersion;
+  if (!isLocalInit && !screenMatchesRoom() && !speculativePublish) {
+    if (speculativeRestorePending && !force) return false;
     if (room.phase !== "picking" && !forceBattleFetch) {
       forceBattleFetch = true;
       void pollRoom(true);
@@ -1289,9 +1331,13 @@ async function sendBattleUpdate(force = false, appliedMoveIds?: number[]): Promi
     (seatInfo.isHost && battle.screen !== "game") ||
     (room.phase === "picking" && canInitOnline(room));
   if (!writer) {
+    /* Writer gate refused after this device already mutated its
+       board (driver election moved on): discard the speculative
+       board and show the server copy, even at the same version,
+       or the queued move applies twice on the next driver pass. */
     if (speculativeRestorePending) {
       forceBattleFetch = true;
-      void pollRoom(true);
+      await pollRoom(true);
     }
     return false;
   }
@@ -1300,6 +1346,7 @@ async function sendBattleUpdate(force = false, appliedMoveIds?: number[]): Promi
   const sendTag = seatInfo.deviceTag;
   const wasInit = room.phase === "picking" && isLocalInit;
   sending = true;
+  speculativeSaveInFlight = speculativeRestorePending;
   sendStartedAt = Date.now();
   try {
     /* Init records go through the compact, idempotent
@@ -1416,6 +1463,7 @@ async function sendBattleUpdate(force = false, appliedMoveIds?: number[]): Promi
           `⚠️ Battle start was rejected (${res.error ?? "unknown"}) — retrying…`),
           "feed-sell");
       }
+      speculativeSaveInFlight = false;
       forceBattleFetch = true;
       await pollRoom(true);
     }
@@ -1451,6 +1499,7 @@ async function sendBattleUpdate(force = false, appliedMoveIds?: number[]): Promi
          the server copy at the same version). Either way the
          speculative local board never drives another move. */
       speculativeRestorePending = true;
+      speculativeSaveInFlight = false;
       forceBattleFetch = true;
       await pollRoom(true);
       if (!seatInfo || seatInfo.code !== sendCode ||
@@ -1465,7 +1514,10 @@ async function sendBattleUpdate(force = false, appliedMoveIds?: number[]): Promi
         "feed-sell");
     }
   } finally {
-    if (seq === sendSeq) sending = false;
+    if (seq === sendSeq) {
+      sending = false;
+      speculativeSaveInFlight = false;
+    }
   }
   return false;
 }
@@ -2140,13 +2192,16 @@ function submitInteract(targetSeat: number | null): void {
    once, and auto-resolve anyone still choosing at the 60s
    deadline (talisman kept, expo invites the richest other). */
 async function driverInteractWork(view: RoomView): Promise<void> {
-  const g = game.G;
+  let g = game.G;
   if (!seatInfo || !g || !g.interact || driverApplying) return;
   /* Never apply queued choices to a mismatched local battle: show
-     the room version first (pollRoom does), then drive. */
-  if (localInitBaseVersion != null || appliedVersion !== view.version) return;
+     the room version first (pollRoom does), then drive. A
+     speculative board awaiting restore is mismatched too. */
+  if (speculativeRestorePending ||
+      localInitBaseVersion != null || appliedVersion !== view.version) return;
+  const boardMonth = g.month;
   const moves = view.pendingMoves.filter(
-    (i) => i.month === g.month && i.kind === "interact");
+    (i) => i.month === boardMonth && i.kind === "interact");
   const deadlinePassed = g.interact.deadlineAt != null &&
     Date.now() + serverOffsetMs > g.interact.deadlineAt;
   const offlineHolders = g.interact.draws
@@ -2157,15 +2212,17 @@ async function driverInteractWork(view: RoomView): Promise<void> {
     })
     .map((d) => d.seat);
   if (!moves.length && !offlineHolders.length && !deadlinePassed) return;
-  /* Serialize with any in-flight save before mutating, then mark
-     the board speculative until its save lands or it is restored. */
-  while (sending && Date.now() - sendStartedAt < 12_000) {
-    await new Promise((r) => window.setTimeout(r, 100));
-  }
-  if (sending || appliedVersion !== view.version) return;
   driverApplying = true;
-  speculativeRestorePending = true;
   try {
+    /* Serialize mutation and saving: wait out any in-flight
+       record, then re-validate — it may have landed a newer
+       version, failed into a pending restore, or replaced the
+       board under us. Only then mark speculative and mutate. */
+    await waitForSendIdle();
+    g = game.G;
+    if (!seatInfo || !g || !g.interact || speculativeRestorePending ||
+        localInitBaseVersion != null || appliedVersion !== view.version) return;
+    speculativeRestorePending = true;
     const appliedIds: number[] = [];
     const newEvents: OnlineEvent[] = [];
     for (const move of moves) {
@@ -2218,7 +2275,7 @@ async function driverInteractWork(view: RoomView): Promise<void> {
 }
 
 async function driverWork(view: RoomView): Promise<void> {
-  const g = game.G;
+  let g = game.G;
   if (!seatInfo || !g || g.mode !== "online" || driverApplying) return;
   if (!view.isDriver || view.phase !== "playing") return;
   /* The driver applies queued moves to the shared battle only.
@@ -2226,8 +2283,10 @@ async function driverWork(view: RoomView): Promise<void> {
      (mismatched local month 1 / reclaim / stale foreground tab),
      applying moves here and sending would revert everyone
      else's trades and done flags — show first, then drive; the
-     moves stay queued server-side meanwhile. */
-  if (localInitBaseVersion != null || appliedVersion !== view.version) return;
+     moves stay queued server-side meanwhile. A speculative
+     board awaiting restore is not the shared battle either. */
+  if (speculativeRestorePending ||
+      localInitBaseVersion != null || appliedVersion !== view.version) return;
   const rem = remainingMs();
   if (rem != null && rem <= 20_000) return; /* final settlement imminent */
   if (visibleScreen() === "settle" && game.interactPending()) {
@@ -2237,9 +2296,10 @@ async function driverWork(view: RoomView): Promise<void> {
   if (visibleScreen() !== "game" || g.pendingSettle || g.winner) return;
   const monthRem = monthRemainingMs(g);
   const expired = monthRem != null && monthRem <= 0;
-  const moves = view.pendingMoves.filter((i) => i.month === g.month);
+  const board = g;
+  const moves = view.pendingMoves.filter((i) => i.month === board.month);
   const offlineSeats = view.players.filter((rp) => {
-    const p = g.players[rp.seat];
+    const p = board.players[rp.seat];
     return p && !p.done && (rp.left || !rp.online) &&
       !moves.some((i) => i.seat === rp.seat);
   }).map((rp) => rp.seat);
@@ -2249,21 +2309,41 @@ async function driverWork(view: RoomView): Promise<void> {
        stale-push revert dropped the flag) and no moves remain:
        flip it here, or nobody ever settles until the clock ends. */
     if (allPlayersDone(g) && !g.pendingSettle) {
-      g.pendingSettle = true;
-      game.renderGame();
-      if (await sendBattleUpdate(true)) void maybeSettle();
-      else void pollRoom(true);
+      /* Same serialization as the move path below: wait out any
+         in-flight record, re-validate, mark speculative before
+         flipping the flag on the local board. */
+      driverApplying = true;
+      try {
+        await waitForSendIdle();
+        g = game.G;
+        if (!seatInfo || !g || g.mode !== "online" ||
+            speculativeRestorePending ||
+            localInitBaseVersion != null ||
+            appliedVersion !== view.version ||
+            !allPlayersDone(g) || g.pendingSettle) return;
+        speculativeRestorePending = true;
+        g.pendingSettle = true;
+        game.renderGame();
+        if (await sendBattleUpdate(true)) void maybeSettle();
+        else void pollRoom(true);
+      } finally {
+        driverApplying = false;
+      }
     }
     return;
   }
   if (!driverViewReady && view.battle == null) return; /* wait for full copy */
-  while (sending && Date.now() - sendStartedAt < 12_000) {
-    await new Promise((r) => window.setTimeout(r, 100));
-  }
-  if (sending || appliedVersion !== view.version) return;
   driverApplying = true;
-  speculativeRestorePending = true;
   try {
+    /* Serialize mutation and saving (see driverInteractWork):
+       wait out any in-flight record and re-validate before
+       marking speculative and applying queued moves. */
+    await waitForSendIdle();
+    g = game.G;
+    if (!seatInfo || !g || g.mode !== "online" ||
+        speculativeRestorePending ||
+        localInitBaseVersion != null || appliedVersion !== view.version) return;
+    speculativeRestorePending = true;
     const appliedIds: number[] = [];
     const newEvents: OnlineEvent[] = [];
     for (const move of moves) {
@@ -2516,7 +2596,13 @@ async function pollRoom(forceApply = false): Promise<void> {
        foreground tab behind a newer record — must show the server
        battle, even when the version numbers happen to match. */
     const screenReady = screenMatchesRoom();
-    if (view.battle) {
+    if (speculativeSaveInFlight) {
+      /* This device is publishing its speculative board right
+         now: restoring the server copy over it mid-save would
+         leave the stale board on screen at the new version,
+         looking caught up. The save result (or its failure
+         restore poll) converges the screen; skip this poll. */
+    } else if (view.battle) {
       /* Reveal windows change redaction without a version bump:
          final-settle (T-20s) and pendingSettle settler secrets, or a
          newly elected driver receiving the unredacted copy. */
@@ -3663,8 +3749,9 @@ function applyGate(): void {
       nextBtn.disabled = true;
       nextBtn.textContent = L("🎴 互動卡選擇中…", "🎴 Interaction cards…");
     } else {
-      /* Host, or the elected replacement driver once the host
-         is stale (closed tab): either may advance the month. */
+      /* Host (TV host included), or the elected replacement
+         driver once the host is stale (closed tab): either may
+         advance the month. */
       const canAdvance = canAdvanceMonth();
       nextBtn.disabled = !(canAdvance || winner);
       if (!canAdvance && !winner) {

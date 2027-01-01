@@ -989,25 +989,25 @@ async function recordBattle(
      can never mark moves applied. */
   /* Published battle versions are immutable: a record never
      deletes or overwrites rows at a version another retry may
-     have claimed. If an unclaimed orphan snapshot already sits
-     at base+1 (a record whose claim lost), this record simply
-     allocates the next free version instead of clearing the
-     orphan — clearing it raced a concurrent claim and could
-     leave two different boards under one version number. The
-     claim below still switches rooms.version from the base
-     version, so exactly one record wins; orphans are removed
-     later by the superseded-version sweep. */
-  /* Allocate above the highest stored version, however many
-     unclaimed orphans sit there: starting at base+1 and probing
-     a few versions let five orphans block every valid save,
-     because cleanup only runs after a successful claim. */
-  const [highest] = await db
+     have claimed. Allocate above the highest stored version for
+     the room, so any number of unclaimed orphan snapshots (a
+     record whose claim lost, a crashed writer) can never block
+     saves — clearing an orphan raced a concurrent claim and
+     could leave two different boards under one version number,
+     and a fixed retry window above base+1 wedged once five
+     orphans piled up. The claim below still switches
+     rooms.version from the base version, so exactly one record
+     wins; a lost claim leaves its rows as an orphan, removed
+     later by the superseded-version sweep after a successful
+     claim. */
+  const maxStored = await db
     .select({
       maxVersion: sql<number>`COALESCE(MAX(${schema.roomBattle.stateVersion}), 0)`,
     })
     .from(schema.roomBattle)
     .where(eq(schema.roomBattle.roomCode, args.code));
-  let newVersion = Math.max(room.version, highest?.maxVersion ?? 0) + 1;
+  let newVersion = Math.max(
+    room.version + 1, (maxStored[0]?.maxVersion ?? 0) + 1);
   const buildRecord = (version: number) => {
   const battleStatements = battleVersionStatements(
     ctx, args.code, version, incoming);
@@ -1088,48 +1088,51 @@ async function recordBattle(
   };
   let claimed = false;
   for (let attempt = 0; attempt < 5; attempt++) {
-  try {
-    claimed = await runRecord(newVersion);
-    break;
-  } catch {
-    /* The batch threw. Three cases: a concurrent record already
-       claimed this version (report stale, never delete its
-       rows); an orphan version from a crashed record blocks
-       the inserts (its summary row exists while the room is
-       still on the base version — allocate the next version);
-       or the write itself was refused (report record_failed).
-       Never rethrow: a thrown record reads on the sender as
-       outcome-unknown (409), so it retries blind and the room
-       sits in picking; a definite refusal lets it confirm by
-       polling and retry with backoff, and the flow mark names
-       the server-side failure instead of a platform code. */
-    const check = await loadRoom(ctx, args.code).catch(() => null);
-    if (!check || check.version !== args.baseBattleVersion) {
-      return { ok: false, error: "stale", version: check?.version ?? room.version, monthDeadlineAt: null, interactDeadlineAt: null };
+    try {
+      claimed = await runRecord(newVersion);
+      break;
+    } catch {
+      /* The batch threw. Three cases: a concurrent record
+         already claimed a version (report stale, never delete
+         its rows); an orphan snapshot landed at our allocated
+         version between the MAX read and this batch (its
+         summary row exists while the room is still on the base
+         version — leave it untouched and allocate the next
+         version); or the write itself was refused (report
+         record_failed). Never rethrow: a thrown record reads on
+         the sender as outcome-unknown (409), so it retries blind
+         and the room sits in picking; a definite refusal lets it
+         confirm by polling and retry with backoff, and the flow
+         mark names the server-side failure instead of a
+         platform code. */
+      const check = await loadRoom(ctx, args.code).catch(() => null);
+      if (!check || check.version !== args.baseBattleVersion) {
+        return { ok: false, error: "stale", version: check?.version ?? room.version, monthDeadlineAt: null, interactDeadlineAt: null };
+      }
+      const orphan = await loadBattleSummary(ctx, args.code, newVersion)
+        .catch(() => null);
+      if (!orphan) return rejectInit("record_failed");
+      /* Orphan snapshot at this version: immutable — allocate
+         the next version instead of clearing it. */
+      newVersion++;
+      if (attempt === 4) return rejectInit("record_failed");
     }
-    const orphan = await loadBattleSummary(ctx, args.code, newVersion)
-      .catch(() => null);
-    if (!orphan) return rejectInit("record_failed");
-    /* Orphan snapshot at this version: leave it untouched
-       (immutable) and allocate the next version. */
-    newVersion++;
-    if (attempt === 4) return rejectInit("record_failed");
-  }
   }
   if (!claimed) {
     /* The version switch matched no room row: a concurrent
        record moved first. Our rows at newVersion stay as an
        unclaimed orphan — never deleted here, because a racing
        retry may have claimed that version between any check
-       and a delete. The superseded sweep removes orphans
-       once a newer version is current. */
+       and a delete. The superseded sweep removes orphans once
+       a newer version is current. */
     const check = await loadRoom(ctx, args.code).catch(() => null);
     return { ok: false, error: "stale", version: check?.version ?? room.version, monthDeadlineAt: null, interactDeadlineAt: null };
   }
-  /* Superseded-version sweep every 4th record instead of
-     every record: readers only ever see rooms.version, so
-     keeping a few old versions briefly is harmless and the
-     20-table delete stays off the hot path. */
+  /* Superseded-version sweep every 4th record instead of every
+     record, and whenever this record allocated past orphans:
+     readers only ever see rooms.version, so keeping a few old
+     versions briefly is harmless and the 20-table delete stays
+     off the hot path. */
   if (newVersion % 4 === 0 || newVersion > room.version + 1) {
     /* Housekeeping only: the record has landed, so a sweep
        failure must never turn it into an outcome-unknown. */
