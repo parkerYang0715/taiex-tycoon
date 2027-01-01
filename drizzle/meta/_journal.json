@@ -1,0 +1,146 @@
+{
+  "version": "7",
+  "dialect": "sqlite",
+  "entries": [
+    {
+      "idx": 0,
+      "version": "6",
+      "when": 1797915125025,
+      "tag": "0001_initial",
+      "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "6",
+      "when": 1797915125025,
+      "tag": "0002_online_rooms",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "6",
+      "when": 1797915959718,
+      "tag": "0003_room_picking_grace_flag",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "6",
+      "when": 1797916096241,
+      "tag": "0004_player_left_game_flag",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "6",
+      "when": 1797916447582,
+      "tag": "0005_reclaim_code",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "6",
+      "when": 1797919126825,
+      "tag": "0006_solo_save_resume",
+      "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "6",
+      "when": 1797919278442,
+      "tag": "0007_room_seat_spectator_unique",
+      "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "6",
+      "when": 1797932082276,
+      "tag": "0008_drop_solo_saves",
+      "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "6",
+      "when": 1797935149112,
+      "tag": "0009_room_intents_simultaneous_turns",
+      "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "6",
+      "when": 1797936987004,
+      "tag": "0010_room_turn_moves_typed_columns",
+      "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "6",
+      "when": 1797951878110,
+      "tag": "0011_typed_battle_tables",
+      "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "6",
+      "when": 1797981997767,
+      "tag": "0012_device_tag_column_names",
+      "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "6",
+      "when": 1798005296146,
+      "tag": "0013_civil_promotions_and_spouse_allowance",
+      "breakpoints": true
+    },
+    {
+      "idx": 13,
+      "version": "6",
+      "when": 1798010484794,
+      "tag": "0014_interaction_cards",
+      "breakpoints": true
+    },
+    {
+      "idx": 14,
+      "version": "6",
+      "when": 1798011396603,
+      "tag": "0015_onlyfans_reveal",
+      "breakpoints": true
+    },
+    {
+      "idx": 15,
+      "version": "6",
+      "when": 1798270147082,
+      "tag": "0016_rename_display_text_columns",
+      "breakpoints": true
+    },
+    {
+      "idx": 16,
+      "version": "6",
+      "when": 1798272076578,
+      "tag": "0017_room_debug_events",
+      "breakpoints": true
+    },
+    {
+      "idx": 17,
+      "version": "6",
+      "when": 1798272293582,
+      "tag": "0018_room_flow_marks_table_name",
+      "breakpoints": true
+    },
+    {
+      "idx": 18,
+      "version": "6",
+      "when": 1798292167798,
+      "tag": "0019_expiry_and_flow_mark_indexes",
+      "breakpoints": true
+    },
+    {
+      "idx": 19,
+      "version": "6",
+      "when": 1798522664681,
+      "tag": "0020_room_idle_watchdog",
+      "breakpoints": true
+    }
+  ]
+}

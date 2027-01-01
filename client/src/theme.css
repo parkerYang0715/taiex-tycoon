@@ -1,0 +1,310 @@
+/* System font stacks only (PingFang TC / Microsoft JhengHei /
+   ui-monospace); nothing is loaded from elsewhere. */
+@import "./game/game.css";
+
+/* ---------- online multiplayer ---------- */
+.mode-row{grid-template-columns:repeat(3,1fr)}
+@media (max-width:720px){.mode-row{grid-template-columns:1fr}}
+.online-bar{
+  position:sticky;top:0;z-index:60;display:flex;flex-wrap:wrap;gap:6px 14px;
+  align-items:center;padding:8px 14px;background:var(--term);color:var(--term-text);
+  font-size:.92rem;border-bottom:2px solid #f5b942;
+}
+.online-bar .ob-code b{font-family:ui-monospace,monospace;font-size:1.25rem;color:#f5b942;letter-spacing:.15em}
+.online-bar .ob-turn{font-weight:700}
+.online-bar .ob-time.urgent{color:#ff8a80;font-weight:900}
+.online-bar .ob-idle{color:#ff8a80;font-weight:900}
+.online-bar .ob-badge{background:#f5b942;color:#111;border-radius:999px;padding:1px 10px;font-weight:700;font-size:.8rem}
+.online-bar .ob-leave{margin-left:auto;min-height:2rem;padding:2px 14px}
+.ol-menu-actions{display:flex;flex-wrap:wrap;gap:10px;margin-top:14px}
+.ol-menu-actions .big-btn{flex:1 1 220px}
+.ol-join-row{display:flex;flex-wrap:wrap;gap:10px;align-items:flex-end;margin-top:16px}
+.ol-join-row input{font-family:ui-monospace,monospace;font-size:1.4rem;letter-spacing:.3em;width:150px;text-align:center}
+.ol-join-row label{display:block;font-size:.85rem;font-weight:700;color:var(--dim)}
+.ol-error{color:var(--up);font-weight:700;min-height:1.4em}
+.ol-error:not(:empty){
+  margin:12px 0 4px;padding:12px 14px;border-radius:12px;line-height:1.55;
+  background:color-mix(in srgb,var(--up) 14%,transparent);
+  border:2px solid var(--up);font-size:1.02rem;
+}
+.ol-panel{margin-top:22px}
+.ol-head{display:flex;flex-wrap:wrap;gap:12px;justify-content:space-between;align-items:flex-start}
+.ol-code-label{color:var(--dim);font-weight:700;font-size:.9rem}
+.ol-code{font-family:ui-monospace,monospace;font-size:clamp(3rem,12vw,5rem);font-weight:700;letter-spacing:.18em;color:var(--up);line-height:1.05}
+.ol-meta{text-align:right;color:var(--dim);font-weight:700}
+.ol-players{display:flex;flex-direction:column;gap:6px;margin:12px 0}
+.ol-player{display:flex;gap:10px;align-items:center;background:var(--panel2);border:1.5px solid var(--line);border-radius:10px;padding:8px 12px;flex-wrap:wrap}
+.ol-dot{width:11px;height:11px;border-radius:50%;flex:none}
+.ol-dot.on{background:#2fbf8f}.ol-dot.off{background:#9aa7b4}
+.ol-name{font-weight:900}
+.ol-role{color:var(--dim)}
+.ol-online{margin-left:auto;color:var(--dim);font-size:.85rem}
+.ol-roles{display:grid;grid-template-columns:repeat(auto-fill,minmax(130px,1fr));gap:10px;margin:14px 0}
+.ol-role-card{display:flex;flex-direction:column;align-items:center;gap:2px;padding:10px 6px;border-radius:12px;border:2px solid var(--line);background:var(--panel);text-align:center}
+.ol-role-card img{width:72px;height:72px;object-fit:cover;border-radius:14px}
+.ol-role-card.sel{border-color:var(--up);background:var(--amber-bg)}
+.ol-role-card:disabled{opacity:.45;cursor:not-allowed}
+.ol-role-name{font-weight:900}
+.ol-role-meta{color:var(--dim);font-size:.85rem}
+.ol-role-taken{color:var(--up);font-weight:700;font-size:.85rem}
+.ol-actions{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-top:14px}
+.ol-flow-log{margin:10px 0 0;padding:10px 12px;border:1.5px solid var(--line);border-radius:10px;background:var(--panel2);font-family:ui-monospace,monospace;font-size:.82rem;line-height:1.6;white-space:pre-wrap;word-break:break-all;max-height:46vh;overflow:auto;text-align:left}
+.ol-locked{font-size:1.05rem}
+.ol-notice{color:var(--up);font-weight:700}
+.guru-secret-banner{
+  margin:10px 0;padding:12px 16px;border-radius:12px;text-align:center;font-weight:900;
+  background:var(--special-bg);color:var(--special-ink);border:1.5px dashed var(--special);
+  font-size:1.05rem;
+}
+body.guru-secret #actionPanel{visibility:hidden}
+body.guru-secret .stocks-panel{visibility:hidden}
+/* Guru intel is private to the guru player's own device: the engine
+   never renders it on the spectator/TV main screen or other players'
+   devices; this is a second lock in case of stale DOM. */
+body.spectator-mode .guru-intel-bar,body.spectator-mode .intel-badge,
+body.guru-secret .guru-intel-bar,body.guru-secret .intel-badge{display:none!important}
+/* Spectator / TV big screen: public info only, larger type */
+body.spectator-mode #actionPanel{display:none}
+body.spectator-mode .game-grid{grid-template-columns:1fr}
+body.spectator-mode .wrap{max-width:1500px}
+body.spectator-mode .board{font-size:1.12rem}
+body.spectator-mode .news h2,body.spectator-mode .reddit h2{font-size:1.7rem}
+body.spectator-mode table.stocks{font-size:1.05rem}
+body.spectator-mode #restartBtn{display:none}
+
+.online-bar .ob-turn-timer{font-family:ui-monospace,monospace;font-weight:700}
+.online-bar .ob-turn-timer.urgent{color:#ff8a80;font-weight:900}
+.big-btn:disabled{opacity:.45;cursor:not-allowed}
+
+/* Last-minute room timeout warning + final settlement */
+.timeout-banner{
+  position:sticky;top:0;z-index:61;padding:10px 14px;text-align:center;
+  font-weight:900;font-size:1.02rem;background:#b45309;color:#fff;
+  border-bottom:2px solid #f5b942;
+}
+.timeout-banner.final{background:#b91c1c;animation:timeout-pulse 1s ease-in-out infinite}
+@keyframes timeout-pulse{0%,100%{filter:brightness(1)}50%{filter:brightness(1.35)}}
+@media (prefers-reduced-motion: reduce){.timeout-banner.final{animation:none}}
+.online-bar .ob-return-code b{font-family:ui-monospace,monospace;color:#f5b942;letter-spacing:.08em}
+.ol-return-code{margin-top:8px;font-weight:900;font-size:1.08rem;padding:10px 12px;border:2px solid #f5b942;border-radius:12px;background:var(--amber-bg)}
+.ol-return-code b{font-family:ui-monospace,monospace;color:var(--up);letter-spacing:.1em}
+.ol-return-code .code-input{font-size:1.2rem;padding:4px 10px}
+.ol-return-code-note{font-weight:700;font-size:.92rem;line-height:1.55;margin-top:6px;color:var(--text)}
+.ol-return-box{margin-top:14px;border:2px solid #f5b942;background:var(--amber-bg);border-radius:12px;padding:12px 14px;display:flex;flex-wrap:wrap;gap:10px;align-items:center}
+.ol-return-box.hidden{display:none}
+.ol-return-label{font-weight:900;font-size:1.02rem;flex:1 1 200px}
+.return-code-reveal{min-height:1.6rem;padding:0 10px;font-size:.85rem}
+
+/* Online request loading feedback */
+.ol-spinner{
+  display:inline-block;width:.95em;height:.95em;margin-right:.45em;vertical-align:-.12em;
+  border:2.5px solid currentColor;border-top-color:transparent;border-radius:50%;
+  animation:ol-spin .7s linear infinite;
+}
+@keyframes ol-spin{to{transform:rotate(360deg)}}
+@media (prefers-reduced-motion: reduce){.ol-spinner{animation-duration:2s}}
+.ol-role-card img{background:var(--panel2)}
+.rules div,.opt-note{overflow-wrap:break-word}
+
+/* Reclaim-seat flow on the online menu */
+.ol-return-code-box{margin-top:18px;border:1.5px dashed var(--line);border-radius:12px;padding:12px 14px}
+.ol-return-code-title{font-weight:900;font-size:1.02rem}
+.ol-return-code-box.ol-return-code-hot{border-color:#f5b942;background:var(--amber-bg)}
+/* Role picking portraits: char placeholder behind the img so the
+   first seconds are never a blank box; img fades in when loaded. */
+.ol-role-imgwrap{position:relative;width:72px;height:72px;border-radius:14px;background:var(--panel2);display:grid;place-items:center;overflow:hidden;flex:none}
+.ol-role-char{font-size:1.9rem;font-weight:900;color:var(--dim)}
+.ol-role-imgwrap img{position:absolute;inset:0;width:72px;height:72px;object-fit:cover;border-radius:14px;opacity:0;transition:opacity .25s ease}
+.ol-role-imgwrap img.loaded{opacity:1}
+@media (prefers-reduced-motion: reduce){.ol-role-imgwrap img{transition:none}}
+.online-bar .return-code-reveal{background:#f5b942;color:#111;border:1.5px solid #f5b942;font-weight:800;border-radius:8px}
+.code-input{font-family:ui-monospace,monospace;font-weight:800;letter-spacing:.08em;background:transparent;border:1.5px dashed #f5b942;border-radius:8px;color:inherit;padding:2px 8px;text-align:center}
+.online-bar .code-input{color:#f5b942}
+
+/* Turn-ownership banner: fixed pill, always visible in an online
+   battle so whose turn it is can never be mistaken. */
+.turn-banner{
+  position:fixed;left:50%;transform:translateX(-50%);z-index:58;
+  bottom:calc(var(--bottom-padding,0px) + 14px);
+  max-width:min(92vw,560px);padding:10px 22px;border-radius:999px;
+  font-weight:900;font-size:1.08rem;text-align:center;pointer-events:none;
+  box-shadow:0 6px 24px rgba(0,0,0,.35);border:2px solid transparent;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+}
+.turn-banner.hidden{display:none}
+.turn-banner.mine{background:#12805c;color:#fff;border-color:#2fbf8f}
+.turn-banner.waiting{background:var(--term);color:#f5b942;border-color:#f5b942}
+.turn-banner.spectator{background:var(--term);color:var(--term-text);border-color:var(--line)}
+/* Off-turn: the current player's panel is visibly not yours. */
+body.not-my-turn #actionPanel{opacity:.5;filter:saturate(.55)}
+body.not-my-turn #endTurnBtn{display:none!important}
+body.in-online-game #actionPanel{margin-bottom:84px}
+
+/* 3-second animation queue: one operation at a time, in order.
+   Trade/timeout slots use this non-blocking card (own device stays
+   operable); special slots use the full-screen action animation;
+   the badge counts what is still queued behind the current slot. */
+.queue-card{position:fixed;left:50%;transform:translateX(-50%);z-index:59;
+  bottom:calc(var(--bottom-padding,0px) + 76px);width:min(92vw,520px);
+  background:var(--term);color:var(--term-text);border:2.5px solid var(--line);
+  border-radius:14px;padding:12px 16px 10px;font-size:1.08rem;font-weight:800;
+  text-align:center;box-shadow:0 8px 28px rgba(0,0,0,.4);pointer-events:none;
+  animation:queue-pop .3s ease}
+.queue-card.hidden{display:none}
+.queue-card.queue-buy{border-color:#e03131}
+.queue-card.queue-sell{border-color:#12805c}
+.queue-card.queue-timeout{border-color:#f5b942}
+.queue-card .up{color:#ff8a80}.queue-card .down{color:#5eead4}
+.queue-progress{height:6px;border-radius:3px;background:rgba(255,255,255,.16);
+  margin-top:9px;overflow:hidden}
+.queue-progress i{display:block;height:100%;width:0;border-radius:3px;
+  background:#f5b942;animation:queue-progress linear forwards}
+@keyframes queue-progress{from{width:0}to{width:100%}}
+@keyframes queue-pop{from{opacity:0;transform:translateX(-50%) translateY(14px) scale(.96)}
+  to{opacity:1;transform:translateX(-50%)}}
+.queue-badge{position:fixed;left:50%;transform:translateX(-50%);z-index:71;
+  bottom:calc(var(--bottom-padding,0px) + 172px);max-width:min(94vw,560px);
+  background:#f5b942;color:#111;border:2px solid #111;border-radius:999px;
+  padding:6px 16px;font-weight:900;font-size:.95rem;text-align:center;
+  box-shadow:0 6px 24px rgba(0,0,0,.35);pointer-events:none;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.queue-badge.hidden{display:none}
+@media (prefers-reduced-motion: reduce){.queue-card{animation:none}}
+
+/* Live feed toasts: connection/action errors only (operations
+   themselves play through the queue above) */
+.feed-toasts{position:fixed;left:50%;transform:translateX(-50%);z-index:57;
+  bottom:calc(var(--bottom-padding,0px) + 76px);width:min(92vw,520px);
+  display:flex;flex-direction:column;gap:6px;pointer-events:none}
+.feed-toast{background:var(--term);color:var(--term-text);border:2px solid var(--line);
+  border-radius:12px;padding:9px 14px;font-size:.98rem;font-weight:700;text-align:center;
+  box-shadow:0 6px 24px rgba(0,0,0,.35);transition:opacity .5s ease}
+.feed-toast.feed-buy{border-color:#e03131}
+.feed-toast.feed-sell{border-color:#12805c}
+.feed-toast.out{opacity:0}
+.feed-toast .up{color:#ff8a80}.feed-toast .down{color:#5eead4}
+@media (prefers-reduced-motion: reduce){.feed-toast{transition:none}}
+body.spectator-mode #newsAssets{display:none}
+
+/* ---------- connection architecture diagram ---------- */
+.arch-entry{display:flex;justify-content:center;margin-top:14px}
+.arch-entry-online{justify-content:flex-start;margin-top:16px}
+.arch-entry-btn{
+  padding:.65rem 1.2rem;border-radius:999px;border:2px solid var(--amber);
+  background:var(--amber-bg);color:var(--text);font-weight:900;font-size:.98rem;
+}
+body.arch-open{overflow:hidden}
+.arch-overlay{
+  position:fixed;inset:0;z-index:80;overflow-y:auto;background:var(--bg);
+  padding-bottom:max(env(safe-area-inset-bottom,0px),var(--bottom-padding,0px));
+}
+.arch-overlay.hidden{display:none}
+.arch-head{
+  position:sticky;top:0;z-index:2;display:flex;align-items:center;gap:12px;
+  padding:12px 16px;background:var(--term);color:var(--term-text);
+  border-bottom:2px solid #f5b942;
+}
+.arch-head h2{margin:0;font-size:1.2rem;font-weight:900;flex:1;min-width:0}
+.arch-close{
+  flex:none;width:2.6rem;height:2.6rem;border-radius:50%;border:2px solid #f5b942;
+  background:transparent;color:#f5b942;font-size:1.1rem;font-weight:900;
+}
+.arch-download-btn{
+  flex:none;padding:.55rem 1.05rem;border-radius:999px;border:2px solid #f5b942;
+  background:#f5b942;color:#111;font-weight:900;font-size:.95rem;min-height:2.6rem;
+}
+.arch-body{max-width:1180px;margin:0 auto;padding:16px 14px 56px}
+.arch-download{
+  display:flex;flex-wrap:wrap;gap:12px;align-items:center;margin-bottom:16px;
+  border:2px solid var(--amber);border-radius:var(--radius);
+  background:var(--panel);padding:14px 16px;
+}
+.arch-download-text{flex:1 1 260px;min-width:0}
+.arch-download-title{font-weight:900;font-size:1.05rem}
+.arch-download-note{color:var(--dim);font-size:.94rem;line-height:1.6;margin-top:2px}
+.arch-download-status{color:var(--down);font-weight:800;font-size:.92rem;margin-top:6px;overflow-wrap:break-word}
+.arch-download-status.hidden{display:none}
+.arch-download-main{padding:.8rem 1.4rem;font-size:1.02rem}
+.arch-md-fallback{flex:1 1 100%;min-width:0}
+.arch-md-fallback summary{font-weight:800;color:var(--dim);cursor:pointer;padding:6px 0}
+.arch-md-label{display:block;font-weight:800;font-size:.9rem;margin:8px 0 6px}
+.arch-md-text{
+  width:100%;box-sizing:border-box;border:1.5px solid var(--line);border-radius:10px;
+  background:var(--panel2);color:var(--text);padding:10px 12px;margin-bottom:10px;
+  font-family:ui-monospace,monospace;font-size:.82rem;line-height:1.55;
+}
+.arch-verdict{
+  background:var(--amber-bg);border:2px solid var(--amber);border-radius:var(--radius);
+  padding:14px 16px;font-size:1.02rem;line-height:1.65;
+}
+.arch-section{margin-top:26px}
+.arch-section h3{margin:0 0 12px;font-size:1.15rem;font-weight:900}
+.arch-no{
+  display:inline-grid;place-items:center;width:1.7rem;height:1.7rem;border-radius:50%;
+  background:var(--up);color:#fff;font-size:.95rem;margin-right:.5rem;vertical-align:-.35rem;
+}
+.arch-flow{display:grid;grid-template-columns:1fr;gap:10px;align-items:stretch}
+.arch-col{display:flex;flex-direction:column;gap:10px;min-width:0}
+.arch-box{
+  border:2px solid var(--line);border-radius:12px;background:var(--panel);
+  padding:12px 14px;box-shadow:var(--shadow);
+}
+.arch-box-title{font-weight:900;font-size:1.02rem;margin-bottom:4px}
+.arch-box-body{color:var(--dim);font-size:.94rem;line-height:1.6;overflow-wrap:break-word}
+.arch-box-body code{font-family:ui-monospace,monospace;color:var(--text);font-size:.88em}
+.arch-client{border-color:var(--accent)}
+.arch-local{border-style:dashed}
+.arch-server{border-color:var(--amber)}
+.arch-db{border-color:var(--down)}
+.arch-arrow{display:flex;flex-direction:column;align-items:center;gap:2px;padding:2px 8px}
+.arch-arrow-line{width:2px;height:22px;background:var(--amber);position:relative}
+.arch-arrow-line::after{
+  content:"";position:absolute;left:50%;bottom:-1px;transform:translateX(-50%);
+  border:6px solid transparent;border-top-color:var(--amber);border-bottom:none;
+}
+.arch-arrow-label{color:var(--amber);font-weight:800;font-size:.86rem;text-align:center;line-height:1.45}
+.arch-note{color:var(--dim);font-size:.94rem;line-height:1.65;margin:12px 0 0}
+.arch-states{display:flex;flex-direction:column;gap:8px}
+.arch-state{
+  border:2px solid var(--line);border-radius:12px;background:var(--panel);
+  padding:10px 14px;display:flex;flex-direction:column;gap:2px;
+}
+.arch-state b{font-family:ui-monospace,monospace;color:var(--up);font-size:1.02rem}
+.arch-state span{color:var(--dim);font-size:.93rem;line-height:1.55}
+.arch-state-arrow{text-align:center;color:var(--amber);font-weight:900;transform:rotate(90deg);line-height:1}
+.arch-steps{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:10px}
+.arch-step{
+  display:flex;gap:12px;border:1.5px solid var(--line);border-radius:12px;
+  background:var(--panel);padding:12px 14px;
+}
+.arch-step-no{
+  flex:none;display:grid;place-items:center;width:1.9rem;height:1.9rem;border-radius:50%;
+  background:var(--term);color:#f5b942;font-weight:900;font-family:ui-monospace,monospace;
+}
+.arch-step-title{font-weight:900}
+.arch-step-body{color:var(--dim);font-size:.94rem;line-height:1.6;margin-top:2px}
+.arch-table-wrap{border:1.5px solid var(--line);border-radius:12px;background:var(--panel)}
+.arch-table{border-collapse:collapse;width:100%;font-size:.93rem;overflow-wrap:break-word}
+.arch-table th,.arch-table td{
+  text-align:left;padding:10px 12px;border-bottom:1px solid var(--line);
+  vertical-align:top;line-height:1.55;
+}
+.arch-table thead th{background:var(--panel2);font-weight:900}
+.arch-table tbody tr:last-child td{border-bottom:none}
+.arch-grid2{display:grid;grid-template-columns:1fr;gap:10px}
+.arch-list{margin:0;padding-left:1.25rem;display:flex;flex-direction:column;gap:10px;line-height:1.65}
+.arch-list li::marker{color:var(--amber);font-weight:900}
+@media (min-width:860px){
+  .arch-flow{grid-template-columns:minmax(0,1fr) 150px minmax(0,1.15fr) 150px minmax(0,1fr)}
+  .arch-arrow{justify-content:center}
+  .arch-arrow-line{width:100%;height:2px}
+  .arch-arrow-line::after{
+    left:auto;right:-1px;bottom:auto;top:50%;transform:translateY(-50%);
+    border:6px solid transparent;border-left-color:var(--amber);border-right:none;
+  }
+  .arch-states{flex-direction:row;align-items:stretch}
+  .arch-state{flex:1;min-width:0}
+  .arch-state-wide{flex:1.7}
+  .arch-state-arrow{align-self:center;transform:none}
+  .arch-grid2{grid-template-columns:1fr 1fr}
+}

@@ -1,0 +1,8 @@
+{
+  "description": "A Taiwan stock board game with same-device play and online room-code multiplayer. Rooms are short-lived and dissolve at their deadlines; no accounts, no saved games.",
+  "entry": "client/dist/index.html",
+  "name": "Dominate TW Stock Online",
+  "platformVersion": 33,
+  "runtime": "typescript",
+  "slug": "dominate-tw-stock-online"
+}
