@@ -481,6 +481,13 @@ function canAdvanceMonth(): boolean {
   const elapsed = Date.now() - lastPollAt;
   return room.hostLastSeenAgoMs + elapsed > STALE_MS;
 }
+/* Board mutation is allowed only from a caught-up server board
+   with no record/driver/settle work in flight. Busy work leaves
+   queued moves queued for the next poll — never mutate first and
+   hope the save serializes behind another record. */
+function canMutateBattle(): boolean {
+  return !sending && !driverApplying && !settling && screenMatchesRoom();
+}
 function allPlayersDone(g: GameState | null | undefined): boolean {
   return !!g && Array.isArray(g.players) && g.players.length >= 2 &&
     !g.winner && g.players.every((p) => p.done);
@@ -1202,41 +1209,41 @@ function restoreBattle(
 
 /* ---------- record / apply ---------- */
 
-/* Wait for any in-flight record to finish (unless it is wedged
-   past the 12s background-tab limit, where the existing wedge
-   recovery supersedes it). Board mutation and saving are
-   serialized through this: a driver that mutated while another
-   save was in flight, then had its own save bounce off the busy
-   check, left the mutation on screen with the move still queued
-   server-side — the same-version refresh then kept the mutated
-   board and the move applied a second time. */
-async function waitForSendIdle(): Promise<void> {
-  while (sending && Date.now() - sendStartedAt < 12_000) {
-    const p = sendPromise;
-    if (p) {
-      try { await p; } catch { /* the send reports itself */ }
-    } else {
-      await new Promise((r) => window.setTimeout(r, 50));
-    }
-  }
+async function sendBattleUpdate(force = false, appliedMoveIds?: number[]): Promise<boolean> {
+  /* Busy: never queue a second record behind the in-flight one.
+     The 700ms tick skips; a mutated board's publish (below) is
+     the only forced path, and it restores on failure. A record
+     wedged past 12s (background-tab throttling) is superseded. */
+  if (sending && Date.now() - sendStartedAt < 12_000) return false;
+  return sendBattleUpdateOnce(force, appliedMoveIds);
 }
 
-async function sendBattleUpdate(force = false, appliedMoveIds?: number[]): Promise<boolean> {
-  if (sending) {
-    /* The 700ms tick (non-force) simply skips a busy record. A
-       forced save — driver publishing applied moves, settler,
-       month start — waits for the in-flight record instead of
-       returning early and stranding its mutation unpublished. */
-    if (!force) return false;
-    await waitForSendIdle();
-  }
-  const p = sendBattleUpdateOnce(force, appliedMoveIds);
-  sendPromise = p;
+/* Publish a board this device just mutated (driver moves,
+   settlement, month start). This wrapper — never the 700ms
+   timer — is the only path allowed to record a speculative
+   board, and it carries the applied move ids. Any failure
+   (busy, refused, lost response, writer gate) restores the
+   server board before anything mutates again, even at the
+   same version; if that recovery poll also fails, the flag
+   stays set, polls keep asking for the full battle
+   (knownBattleVersion -1), and the timer cannot publish. */
+let mutatedPublishInFlight = false;
+async function publishMutatedBattle(
+  appliedMoveIds?: number[],
+): Promise<boolean> {
+  speculativeRestorePending = true;
+  mutatedPublishInFlight = true;
+  let ok = false;
   try {
-    return await p;
+    ok = await sendBattleUpdate(true, appliedMoveIds);
   } finally {
-    if (sendPromise === p) sendPromise = null;
+    mutatedPublishInFlight = false;
   }
+  if (!ok) {
+    forceBattleFetch = true;
+    await pollRoom(true);
+  }
+  return ok;
 }
 
 async function sendBattleUpdateOnce(force = false, appliedMoveIds?: number[]): Promise<boolean> {
@@ -1286,10 +1293,11 @@ async function sendBattleUpdateOnce(force = false, appliedMoveIds?: number[]): P
   /* Speculative board (driver applied queued moves locally, save
      not landed): screenMatchesRoom() is false, but the forced
      save that publishes exactly that board must go through while
-     its base is still the room version. The non-force tick never
+     its base is still the room version. The 700ms timer never
      publishes it (it would land without the applied-move ids)
      and never triggers a restore poll mid-save either. */
-  const speculativePublish = force && speculativeRestorePending &&
+  const speculativePublish = mutatedPublishInFlight &&
+    speculativeRestorePending &&
     localInitBaseVersion == null &&
     appliedVersion >= 0 && appliedVersion === roomVersion;
   if (!isLocalInit && !screenMatchesRoom() && !speculativePublish) {
@@ -1548,6 +1556,7 @@ function applyRoomBattle(view: RoomView): void {
      own planned moves / news truth, and grafting those onto the
      room battle would settle the wrong market. */
   const prevIsSameBattle =
+    !speculativeRestorePending &&
     localInitBaseVersion == null && appliedVersion === view.version;
   if (prev && prev.month === g.month) {
     g.interactDrawShown = !!prev.interactDrawShown;
@@ -2058,15 +2067,6 @@ async function submitTurnMove(
     }), null, 2, 6_000);
     if (!res.ok) {
       pendingMove = null;
-      /* Done has no cancel button anymore, so a refused Done must
-         not leave this device optimistically locked: unlock unless
-         the server says the month really is done/over (the forced
-         poll below then paints the true state). */
-      if (kind === "done" && res.error !== "already_done" &&
-          res.error !== "month_over") {
-        const me = game.panelPlayer();
-        if (me && !me.specialUsed) me.done = false;
-      }
       if (kind === "special") {
         failOwnSpecial(`<b>${L("特殊行動未送出", "Special not sent")}</b><br>` +
           L("本月可能已結束或你已完成，請看最新狀態。", "The month may have ended or you are already done — check the latest state."));
@@ -2084,13 +2084,6 @@ async function submitTurnMove(
     return true;
   } catch {
     pendingMove = null;
-    /* Same unlock on connection failure: the toast says retry, so
-       the Done button must be tappable again. If the move actually
-       landed, the retry is a harmless duplicate Done. */
-    if (kind === "done") {
-      const me = game.panelPlayer();
-      if (me && !me.specialUsed) me.done = false;
-    }
     if (kind === "special") {
       failOwnSpecial(`<b>${L("連線失敗", "Connection failed")}</b><br>` +
         L("特殊行動沒有送出，請再試一次。", "The special was not sent — please try again."));
@@ -2173,7 +2166,6 @@ function submitDone(): void {
     return;
   }
   if (!requireRoomBattleOnScreen()) return;
-  if (me) me.done = true; /* optimistic; poll corrects on failure */
   void submitTurnMove("done", {});
 }
 
@@ -2197,8 +2189,7 @@ async function driverInteractWork(view: RoomView): Promise<void> {
   /* Never apply queued choices to a mismatched local battle: show
      the room version first (pollRoom does), then drive. A
      speculative board awaiting restore is mismatched too. */
-  if (speculativeRestorePending ||
-      localInitBaseVersion != null || appliedVersion !== view.version) return;
+  if (!canMutateBattle() || appliedVersion !== view.version) return;
   const boardMonth = g.month;
   const moves = view.pendingMoves.filter(
     (i) => i.month === boardMonth && i.kind === "interact");
@@ -2214,14 +2205,6 @@ async function driverInteractWork(view: RoomView): Promise<void> {
   if (!moves.length && !offlineHolders.length && !deadlinePassed) return;
   driverApplying = true;
   try {
-    /* Serialize mutation and saving: wait out any in-flight
-       record, then re-validate — it may have landed a newer
-       version, failed into a pending restore, or replaced the
-       board under us. Only then mark speculative and mutate. */
-    await waitForSendIdle();
-    g = game.G;
-    if (!seatInfo || !g || !g.interact || speculativeRestorePending ||
-        localInitBaseVersion != null || appliedVersion !== view.version) return;
     speculativeRestorePending = true;
     const appliedIds: number[] = [];
     const newEvents: OnlineEvent[] = [];
@@ -2262,12 +2245,10 @@ async function driverInteractWork(view: RoomView): Promise<void> {
     if (g.settleDisplay) {
       game.renderSettleScreen(g.settleDisplay.moveRows, g.settleDisplay.playerCards);
     }
-    const ok = await sendBattleUpdate(true, appliedIds);
+    const ok = await publishMutatedBattle(appliedIds);
     if (ok) {
       processEvents(g);
       updateBar();
-    } else {
-      await pollRoom(true);
     }
   } finally {
     driverApplying = false;
@@ -2285,8 +2266,7 @@ async function driverWork(view: RoomView): Promise<void> {
      else's trades and done flags — show first, then drive; the
      moves stay queued server-side meanwhile. A speculative
      board awaiting restore is not the shared battle either. */
-  if (speculativeRestorePending ||
-      localInitBaseVersion != null || appliedVersion !== view.version) return;
+  if (!canMutateBattle() || appliedVersion !== view.version) return;
   const rem = remainingMs();
   if (rem != null && rem <= 20_000) return; /* final settlement imminent */
   if (visibleScreen() === "settle" && game.interactPending()) {
@@ -2309,23 +2289,12 @@ async function driverWork(view: RoomView): Promise<void> {
        stale-push revert dropped the flag) and no moves remain:
        flip it here, or nobody ever settles until the clock ends. */
     if (allPlayersDone(g) && !g.pendingSettle) {
-      /* Same serialization as the move path below: wait out any
-         in-flight record, re-validate, mark speculative before
-         flipping the flag on the local board. */
       driverApplying = true;
       try {
-        await waitForSendIdle();
-        g = game.G;
-        if (!seatInfo || !g || g.mode !== "online" ||
-            speculativeRestorePending ||
-            localInitBaseVersion != null ||
-            appliedVersion !== view.version ||
-            !allPlayersDone(g) || g.pendingSettle) return;
         speculativeRestorePending = true;
         g.pendingSettle = true;
         game.renderGame();
-        if (await sendBattleUpdate(true)) void maybeSettle();
-        else void pollRoom(true);
+        if (await publishMutatedBattle()) void maybeSettle();
       } finally {
         driverApplying = false;
       }
@@ -2335,14 +2304,6 @@ async function driverWork(view: RoomView): Promise<void> {
   if (!driverViewReady && view.battle == null) return; /* wait for full copy */
   driverApplying = true;
   try {
-    /* Serialize mutation and saving (see driverInteractWork):
-       wait out any in-flight record and re-validate before
-       marking speculative and applying queued moves. */
-    await waitForSendIdle();
-    g = game.G;
-    if (!seatInfo || !g || g.mode !== "online" ||
-        speculativeRestorePending ||
-        localInitBaseVersion != null || appliedVersion !== view.version) return;
     speculativeRestorePending = true;
     const appliedIds: number[] = [];
     const newEvents: OnlineEvent[] = [];
@@ -2382,13 +2343,11 @@ async function driverWork(view: RoomView): Promise<void> {
     g.onlineEvents = [...(g.onlineEvents ?? []), ...newEvents].slice(-40);
     if (!g.winner && g.players.every((p) => p.done)) g.pendingSettle = true;
     game.renderGame();
-    const ok = await sendBattleUpdate(true, appliedIds);
+    const ok = await publishMutatedBattle(appliedIds);
     if (ok) {
       processEvents(g);
       updateBar();
       void maybeSettle();
-    } else {
-      await pollRoom(true);
     }
   } finally {
     driverApplying = false;
@@ -2436,7 +2395,8 @@ async function pollRoom(forceApply = false): Promise<void> {
     view = await withTimeout(api.getRoom({
       code: pollCode, deviceTag: pollTag,
       knownBattleVersion:
-        forceBattleFetch || localInitBaseVersion != null
+        forceBattleFetch || localInitBaseVersion != null ||
+        speculativeRestorePending
           ? -1
           : appliedVersion,
       driverViewReady,
@@ -2649,14 +2609,15 @@ async function pollRoom(forceApply = false): Promise<void> {
 
 async function maybeSettle(): Promise<void> {
   const g = game.G;
-  if (!seatInfo || !g || g.mode !== "online" || settling) return;
-  if (!screenMatchesRoom()) return; /* show the shared battle first */
+  if (!seatInfo || !g || g.mode !== "online") return;
+  if (!canMutateBattle()) return; /* show the shared battle first */
+  let watchdogFlip = false;
   if (!g.pendingSettle) {
     /* Watchdog path: everyone done for a while but the flag never
        landed — settle anyway (queue drain still respected below). */
     if (!(allPlayersDone(g) && allDoneSince &&
         Date.now() - allDoneSince > ALL_DONE_FORCE_MS)) return;
-    g.pendingSettle = true;
+    watchdogFlip = true;
   }
   /* Everyone is done, but operations are still playing their 3s
      slots on this device: settlement enters only after the last
@@ -2666,13 +2627,15 @@ async function maybeSettle(): Promise<void> {
   if (!canSettle()) return;
   if (!g.moves) return; /* waiting for secret reveal via poll */
   settling = true;
+  speculativeRestorePending = true;
   try {
+    if (watchdogFlip) g.pendingSettle = true;
     game.settleMonth();
     /* OnlyFans reveal first, then the interaction-card draw. */
     game.playOnlyfansRevealAnim(() => {
       if (g.interact && g.interact.month === g.month) game.playInteractDrawAnim();
     });
-    await sendBattleUpdate(true);
+    await publishMutatedBattle();
   } finally {
     settling = false;
   }
@@ -3145,18 +3108,18 @@ function updateTimeoutBanner(): void {
    Settle screen: declare the winner directly. Lobby/picking has
    nothing to settle; the room simply releases. */
 async function maybeFinalSettle(): Promise<void> {
-  if (!seatInfo || !room || settling) return;
+  if (!seatInfo || !room) return;
   const rem = remainingMs();
   if (rem == null || rem > FINAL_MS) return;
   const g = game.G;
   if (room.phase !== "playing" || !g || g.mode !== "online") return;
-  if (!screenMatchesRoom() && !(g as Record<string, unknown>).finalSettled) return;
+  if (!canMutateBattle() && !(g as Record<string, unknown>).finalSettled) return;
   if ((g as Record<string, unknown>).finalSettled) {
     /* Settled locally; retry the push until the server takes it
        (a stale overwrite clears finalSettled and we re-settle). */
-    if (!finalSendDone && finalSettler()) {
+    if (!finalSendDone && finalSettler() && !sending && !driverApplying) {
       const before = appliedVersion;
-      await sendBattleUpdate(true);
+      await publishMutatedBattle();
       if (appliedVersion > before) finalSendDone = true;
     }
     return;
@@ -3170,6 +3133,7 @@ async function maybeFinalSettle(): Promise<void> {
   clearEventQueue();
   finalSettleDone = true;
   settling = true;
+  speculativeRestorePending = true;
   try {
     (g as Record<string, unknown>).cpuGeneration =
       (((g as Record<string, unknown>).cpuGeneration as number) || 0) + 1;
@@ -3181,7 +3145,7 @@ async function maybeFinalSettle(): Promise<void> {
     g.pendingSettle = false;
     game.playWinAnim();
     const before = appliedVersion;
-    await sendBattleUpdate(true);
+    await publishMutatedBattle();
     if (appliedVersion > before) finalSendDone = true;
   } finally {
     settling = false;
@@ -3643,10 +3607,11 @@ function applyGate(): void {
       if (waited > ALL_DONE_FORCE_MS) {
         const driverHasPending = !!room?.isDriver &&
           room.pendingMoves.some((m) => m.month === g.month);
-        if (!g.pendingSettle && !driverHasPending) {
+        if (!g.pendingSettle && !driverHasPending && canMutateBattle()) {
+          speculativeRestorePending = true;
           g.pendingSettle = true;
           game.renderGame();
-          void sendBattleUpdate(true);
+          void publishMutatedBattle();
         }
         if (queueBusy() &&
             waited > ALL_DONE_FORCE_MS + allDoneQueueSlots * ANIM_MS + 6_000) {
@@ -4164,10 +4129,15 @@ export function initOnline(bridge: GameBridge, roleImgs: Record<string, string>)
     settleLeaveArmed = false;
     void leaveRoom();
   };
+  w.__onlineCanAdvanceMonth = () => canAdvanceMonth() && canMutateBattle();
   w.__onlineAfterMonth = () => {
     precomputeGuruIntel();
     if (canAdvanceMonth()) hostMonthStartPending = true;
-    void sendBattleUpdate(true);
+    /* Month 1 init records through the idempotent init path;
+       every later month start is a mutated board and publishes
+       only through the wrapper (restore on failure). */
+    if (localInitBaseVersion != null) void sendBattleUpdate(true);
+    else void publishMutatedBattle();
   };
   /* Simultaneous-turn submission hooks used by the engine panel. */
   w.__onlinePending = () => pendingMove != null;
@@ -4189,7 +4159,13 @@ export function initOnline(bridge: GameBridge, roleImgs: Record<string, string>)
   window.addEventListener("wheel", noteHumanTouch, { passive: true });
 
   window.setInterval(() => void pollRoom(), 1000);
-  window.setInterval(() => void sendBattleUpdate(), 700);
+  /* The 700ms tick only retries an unconfirmed month-1 init
+     record. It never publishes a mutated board (that would land
+     without applied move ids after a failed save + failed
+     recovery poll); mutated boards publish via the wrapper. */
+  window.setInterval(() => {
+    if (localInitBaseVersion != null) void sendBattleUpdate();
+  }, 700);
   window.setInterval(applyGate, 400);
   /* Background tabs throttle timers; on return, refreshRoom the clock and
      room state immediately instead of showing a frozen countdown. */
@@ -4204,7 +4180,7 @@ export function initOnline(bridge: GameBridge, roleImgs: Record<string, string>)
        the caught up one. */
     void (async () => {
       await pollRoom(true);
-      await sendBattleUpdate(true);
+      if (localInitBaseVersion != null) await sendBattleUpdate(true);
       updateBar();
       updateTimeoutBanner();
       document.querySelectorAll("[data-countdown]").forEach((n) => {

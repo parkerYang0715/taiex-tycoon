@@ -84,16 +84,15 @@ shape that publishes cleanly:
   silent past 8s; the server record allowance mirrors it (host,
   or host-stale + `electDriver` caller) for settle/win/next-month
   transitions. Closing the host tab is not a clean Leave.
-- A driver marks its board speculative BEFORE mutating it
-  (`speculativeRestorePending`, driverWork/driverInteractWork,
-  after waiting out any in-flight save); while set,
-  `screenMatchesRoom()` is false (no submit/drive/settle) and
-  only the forced save publishing that board may record. A
-  refused, thrown/lost, or writer-gate-blocked save keeps the
-  flag and force-polls the server copy back on screen, even at
-  the same version, so a queued move never applies twice.
-  Forced saves wait for an in-flight record instead of returning
-  early; polls never restore over a speculative save in flight.
+- Board mutation only from a caught-up server board with no
+  record/driver/settle work in flight (`canMutateBattle()`);
+  busy work leaves queued moves queued. A mutated board
+  publishes only through `publishMutatedBattle` (carrying
+  applied move ids) — never the 700ms timer, which only
+  retries an unconfirmed month-1 init. Any publish failure
+  keeps `speculativeRestorePending` set and restores the
+  server board before mutating again, even at the same
+  version; polls ask for the full battle while it is set.
 - Published battle versions are immutable: a record never
   deletes or overwrites a battle version. New versions allocate
   above `MAX(state_version)` for the room (at least
