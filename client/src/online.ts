@@ -101,9 +101,6 @@ let roomVersion = -1;
 let localInitBaseVersion: number | null = null;
 let lastSentSig = "";
 let sending = false;
-let sendPromise: Promise<boolean> | null = null; /* in-flight record,
-   so a forced save / driver mutation can wait for it instead of
-   racing it (serialize mutation and saving) */
 let onlineModeSelected = false;
 let selectedRole: string | null = null;
 let seenEventIds = new Set<string>();
@@ -1394,6 +1391,20 @@ async function sendBattleUpdateOnce(force = false, appliedMoveIds?: number[]): P
       return appliedVersion >= 0 && localInitBaseVersion == null;
     }
     if (res.ok) {
+      /* Delayed acknowledgement: a poll may have shown a newer
+         board while this save was in flight, or a newer send may
+         have superseded this one (wedged-record retry). Stamping
+         this response's version then rolls appliedVersion /
+         roomVersion backward and treats an older board as
+         current. Only the active send for the board still on
+         screen, at a version no older than the newest seen, may
+         confirm; anything else fetches the authoritative board. */
+      if (seq !== sendSeq || game.G !== g || res.version < roomVersion) {
+        speculativeSaveInFlight = false;
+        forceBattleFetch = true;
+        await pollRoom(true);
+        return false;
+      }
       if (wasInit) {
         markFlow("init_confirmed", {
           durationMs: Date.now() - sendStartedAt, throttleMs: 60_000,
@@ -3107,20 +3118,51 @@ function updateTimeoutBanner(): void {
    (prices + income), then highest net worth wins even below goal.
    Settle screen: declare the winner directly. Lobby/picking has
    nothing to settle; the room simply releases. */
+/* The final result counts as done only once the board on screen
+   is the server-confirmed final board: a version increase alone
+   proves nothing (it may be someone else's record, or the
+   recovery poll restoring the pre-final board at a newer
+   version), and a speculative board is by definition unconfirmed. */
+function finalSettleConfirmed(): boolean {
+  const cur = game.G;
+  return !!cur &&
+    (cur as Record<string, unknown>).finalSettled === true &&
+    appliedVersion >= 0 && appliedVersion === roomVersion &&
+    !speculativeRestorePending;
+}
+
 async function maybeFinalSettle(): Promise<void> {
   if (!seatInfo || !room) return;
   const rem = remainingMs();
   if (rem == null || rem > FINAL_MS) return;
   const g = game.G;
   if (room.phase !== "playing" || !g || g.mode !== "online") return;
+  /* settling is the concurrency lock: one final attempt at a
+     time, whether settling fresh or retrying the publish. */
+  if (settling) return;
   if (!canMutateBattle() && !(g as Record<string, unknown>).finalSettled) return;
   if ((g as Record<string, unknown>).finalSettled) {
-    /* Settled locally; retry the push until the server takes it
-       (a stale overwrite clears finalSettled and we re-settle). */
+    if (finalSettleConfirmed()) {
+      finalSettleDone = true;
+      finalSendDone = true;
+      return;
+    }
+    /* Settled locally but unconfirmed; retry the push until the
+       server takes it. A failed push whose recovery poll shows
+       the pre-final board clears finalSettled, and the fresh
+       settle below runs again — finalSettleDone is never set
+       before confirmation, so it cannot block that retry. */
     if (!finalSendDone && finalSettler() && !sending && !driverApplying) {
-      const before = appliedVersion;
-      await publishMutatedBattle();
-      if (appliedVersion > before) finalSendDone = true;
+      settling = true;
+      try {
+        await publishMutatedBattle();
+      } finally {
+        settling = false;
+      }
+      if (finalSettleConfirmed()) {
+        finalSettleDone = true;
+        finalSendDone = true;
+      }
     }
     return;
   }
@@ -3131,7 +3173,6 @@ async function maybeFinalSettle(): Promise<void> {
   /* Battle clock beats the animation queue: the room is about to
      release, so queued slots are dropped and settlement is now. */
   clearEventQueue();
-  finalSettleDone = true;
   settling = true;
   speculativeRestorePending = true;
   try {
@@ -3144,15 +3185,20 @@ async function maybeFinalSettle(): Promise<void> {
     (g as Record<string, unknown>).finalSettled = true;
     g.pendingSettle = false;
     game.playWinAnim();
-    const before = appliedVersion;
     await publishMutatedBattle();
-    if (appliedVersion > before) finalSendDone = true;
+    /* Done flags only after confirmation (see above): if the
+       publish failed and recovery restored the pre-final board,
+       the next tick settles again instead of leaving the match
+       without a winner. */
+    if (finalSettleConfirmed()) {
+      finalSettleDone = true;
+      finalSendDone = true;
+    }
   } finally {
     settling = false;
   }
   void pollRoom();
 }
-
 function returnCodeShown(): boolean {
   return Date.now() < returnCodeRevealUntil;
 }

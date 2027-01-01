@@ -112,3 +112,20 @@ before reporting. Note the gate result can lag or flip between
 rebuilds of identical code — re-check after the final build,
 twice, spaced minutes apart, and tell the user to sync promptly
 while it is clear.
+- Move acceptance and month closure are atomic both ways:
+  `submitTurnMove` inserts only while the room's current battle
+  still accepts moves for that month (settlement winning the
+  race returns `month_over`, never a move id), and a record
+  that closes the month (pendingSettle / settle / win / next
+  month / final) cannot claim while accepted moves for that
+  month are unapplied and not in its applied ids — the driver
+  refetches the queue, applies them, and retries.
+- Final settlement counts as done only when the board on screen
+  is the server-confirmed final board (`finalSettleConfirmed()`);
+  `settling` serializes attempts and the done flags are set
+  only after confirmation, so a failed final publish whose
+  recovery poll restores the pre-final board settles again.
+- A save acknowledgement never rolls versions back: it confirms
+  only if it is still the active send, for the board still on
+  screen, at a version no older than the newest seen;
+  otherwise the client fetches the authoritative board.

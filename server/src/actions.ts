@@ -1000,6 +1000,36 @@ async function recordBattle(
      wins; a lost claim leaves its rows as an orphan, removed
      later by the superseded-version sweep after a successful
      claim. */
+  /* Month closure is atomic with move acceptance: a record that
+     closes the month (pendingSettle, settle/win screen, next
+     month, final settlement) must include every accepted move
+     for that month. A move accepted after the driver read the
+     queue but before this record commits would otherwise be
+     deleted unapplied by next-month cleanup while its sender
+     holds a move id. Refuse here (driver refetches the queue,
+     applies it, retries) and guard the claim below the same
+     way, so a move landing between this check and the batch
+     also blocks closure instead of disappearing. */
+  const closesMonth = roomBattle != null && (
+    (incoming.pendingSettle && !roomBattle.pendingSettle) ||
+    (roomBattle.screen === "game" && incoming.screen !== "game") ||
+    incoming.month > roomBattle.month ||
+    (incoming.finalSettled && !roomBattle.finalSettled) ||
+    (incoming.winnerSeat != null && roomBattle.winnerSeat == null));
+  if (closesMonth && roomBattle) {
+    const applied = new Set(args.appliedMoveIds ?? []);
+    const unapplied = await db
+      .select({ id: schema.roomTurnMoves.id })
+      .from(schema.roomTurnMoves)
+      .where(and(
+        eq(schema.roomTurnMoves.roomCode, args.code),
+        eq(schema.roomTurnMoves.month, roomBattle.month),
+        sql`${schema.roomTurnMoves.appliedAt} IS NULL`,
+      ));
+    if (unapplied.some((r) => !applied.has(r.id))) {
+      return { ok: false, error: "moves_pending", version: room.version, monthDeadlineAt: null, interactDeadlineAt: null };
+    }
+  }
   const maxStored = await db
     .select({
       maxVersion: sql<number>`COALESCE(MAX(${schema.roomBattle.stateVersion}), 0)`,
@@ -1032,6 +1062,16 @@ async function recordBattle(
         eq(schema.rooms.code, args.code),
         eq(schema.rooms.version, args.baseBattleVersion),
         sql`(SELECT COUNT(*) FROM room_players WHERE room_code = ${args.code}) = ${players.length}`,
+        ...(closesMonth && roomBattle
+          ? [sql`NOT EXISTS (SELECT 1 FROM room_turn_moves
+              WHERE room_code = ${args.code}
+                AND month = ${roomBattle.month}
+                AND applied_at IS NULL
+                ${args.appliedMoveIds?.length
+                  ? sql`AND id NOT IN (${sql.join(
+                      args.appliedMoveIds.map((id) => sql`${id}`), sql`, `)})`
+                  : sql``})`]
+          : []),
       ))
       .returning({ version: schema.rooms.version }),
   ];
@@ -2250,21 +2290,46 @@ export const Actions = {
       await db.update(schema.roomPlayers)
         .set({ lastSeenAt: now })
         .where(eq(schema.roomPlayers.id, me.id));
-      const inserted = await db.insert(schema.roomTurnMoves).values({
-        roomCode: args.code,
-        seat: me.seat,
-        month: args.month,
-        kind: args.kind,
-        tradeSide: args.kind === "trade" ? (args.tradeSide ?? null) : null,
-        stockCode: args.kind === "trade" ? (args.stockCode ?? null) : null,
-        tradeAmountNtd: args.kind === "trade" ? (args.tradeAmountNtd ?? null) : null,
-        closeAll: args.kind === "trade" && args.closeAll ? 1 : 0,
-        specialActionId: args.kind === "special" ? (args.specialActionId ?? null) : null,
-        interactTargetSeat: interactMove ? (args.interactTargetSeat ?? null) : null,
-        moveReceiptTag: args.moveReceiptTag,
-        createdAt: now,
-        appliedAt: null,
-      }).returning({ id: schema.roomTurnMoves.id });
+      /* Acceptance is atomic with month closure: the insert only
+         lands while the room's current battle still accepts moves
+         for this month. Validating against a summary read earlier
+         and inserting separately let settlement start in between;
+         the sender got a move id and next-month cleanup then
+         deleted the unapplied trade. Settlement winning the race
+         now returns month_over instead of a move id. */
+      const inserted = await db.all<{ id: number }>(sql`
+        INSERT INTO room_turn_moves
+          (room_code, seat, month, kind, trade_side, stock_code,
+           trade_amount_ntd, close_all, special_action_id,
+           interact_target_seat, move_receipt_tag, created_at, applied_at)
+        SELECT ${args.code}, ${me.seat}, ${args.month}, ${args.kind},
+               ${args.kind === "trade" ? (args.tradeSide ?? null) : null},
+               ${args.kind === "trade" ? (args.stockCode ?? null) : null},
+               ${args.kind === "trade" ? (args.tradeAmountNtd ?? null) : null},
+               ${args.kind === "trade" && args.closeAll ? 1 : 0},
+               ${args.kind === "special" ? (args.specialActionId ?? null) : null},
+               ${interactMove ? (args.interactTargetSeat ?? null) : null},
+               ${args.moveReceiptTag}, ${now}, NULL
+        WHERE EXISTS (
+          SELECT 1 FROM rooms
+          JOIN room_battle
+            ON room_battle.room_code = rooms.code
+           AND room_battle.state_version = rooms.version
+          WHERE rooms.code = ${args.code}
+            AND rooms.phase = 'playing'
+            AND room_battle.month = ${args.month}
+            AND room_battle.winner_seat IS NULL
+            ${interactMove
+              ? sql`AND room_battle.screen = 'settle'
+                    AND room_battle.interact_month = ${args.month}`
+              : sql`AND room_battle.screen = 'game'
+                    AND room_battle.pending_settle = 0
+                    AND (room_battle.month_deadline_at IS NULL
+                         OR room_battle.month_deadline_at >= ${now - 3000})`})
+        RETURNING id`);
+      if (!inserted.length) {
+        return { ok: false, error: "month_over", moveId: null, serverNow: now };
+      }
       ctx.invalidateQueries();
       return { ok: true, error: null, moveId: inserted[0]?.id ?? null, serverNow: now };
     },
