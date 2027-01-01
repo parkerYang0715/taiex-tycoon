@@ -1,67 +1,62 @@
 # Data Plan
 
-## Context tracking
-- `重建連線版 但也要保持 同一個裝置的選擇`（使用者原話；同裝置 2–8 人與電腦對戰保留，新增連線對戰）
-- `假如玩家中斷連線 就讓電腦隨機操作 （不能太聰明 但也不能太笨 全部買高風險操作）`（使用者原話；心跳逾時由中等智力偏高風險 CPU 接管，重連拿回控制）
-- 既有遊戲 slug `dominate-tw-stock`（static 版）為玩法權威來源：原封重用其 CSS/HTML/JS 引擎與 7 張角色頭像（2–8 人、7 角色、1,200 萬預設/2,000 萬目標、PTT 75/25 新聞＋趨勢延續＋近 3 月走勢、正二大盤×2 台積電權重 40–60%、融資/做空上限、籌碼池衝擊 6%/10%、蛇形落後優先、放黑函/護盤、交易確認、中文|En 切換、破產重置、音效、股神遮罩、海島飛行動畫、角色輪播），不簡化、不改平衡數字。連線版與離線版共用同一引擎；連線專屬差異只有房間、同步、保密與期限。
-- 無外來資料來源：股價、新聞、角色與平衡數字皆為遊戲內建內容。
-
 ## Modes
-- 同裝置 2–8 人輪流、單挑電腦：純本機進行，重新整理即重開，與離線版一致。
-- 連線對戰：4 位數房號加入，每局最多 7 台裝置（6 玩家＋1 觀戰主畫面），同時最多 25 間房。
-- 觀戰主畫面只看公開資訊；少年股神的交易與內線消息只出現在股神自己的裝置，結算前其他裝置看到的是月初凍結的財務數字。
+- Same-device 2–8 players and 1v1 vs CPU: local only, restart on refresh.
+- Online: 4-digit room code, max 6 players + 1 spectator screen per room,
+  max 25 rooms at once. All modes share one game engine; online adds rooms,
+  sync, secrecy, and deadlines only.
+- No external data: prices, news, roles, and balance numbers are built in.
 
 ## Online flow
-- 階段期限（各階段分開計）：大廳 15 分鐘未開始即解散；選角 2 分鐘，未鎖定者自動隨機鎖定（≤4 人角色不重複、5 人以上同角色最多 2），另給房主裝置 60 秒初始化寬限；對戰 2 小時，最後 1 分鐘全裝置提醒，最後 10 秒由結算者直接結算、淨資產最高者勝。期限在每次房間操作時檢查，到期房間立即解散並釋出名額。
-- 同步回合：每月全員同時行動，2 分鐘月時鐘（伺服器在月初蓋章）。交易/特殊行動/完成以固定欄位送出（交易方向、股票代碼、NT$ 金額、全平旗標、特殊行動 id），由當選的驅動裝置（房主在線優先，否則座位最前的新鮮玩家）依伺服器時間順序套用到共用對戰，籌碼池衝擊依行動順序；每批發布一個對戰版本，全員輪詢套用。
-- 動畫佇列：每個可見操作（他人交易、特殊行動、逾時自動買、自己的交易結果與特殊行動）依到達順序各播滿 3 秒，不重疊；股神交易不進他人佇列，股神特殊行動公開照播。最後一個操作播完才進當月結算；全員完成另有 4 秒 watchdog 強制結算，避免卡住。
-- 完成不可反悔：特殊行動執行成功即自動完成本月；按「完成本月行動」即鎖定本月，兩者都不提供取消。被拒或沒送出的特殊行動不算完成。
-- 逾時：未完成者自動買現金 1/10 高股息 ETF；離線/離開座位由驅動裝置以 CPU（中等智力、偏高風險）代打。
-- 四分頁回合介面：新聞／交易／特殊行動／本月摘要，每月從新聞開始；股神情報卡同時出現在新聞與交易頁，明寫只有本人看得到。每月結算畫面顯示各玩家資產走勢與排名變化；自己回合顯示持倉、現金與跟上個月的變化。
+- Deadlines: lobby 15 min, role picking 2 min (unlocked players auto-lock;
+  +60 s host init grace), battle 2 h. Expired rooms dissolve and free slots.
+- Simultaneous monthly turns on a 2-minute server-stamped clock. Moves
+  (trade / special / done / interaction card) are typed rows in a queue;
+  the elected driver device applies them in server-time order and publishes
+  a new battle version; everyone polls and applies it.
+- Visible actions play back as a 3-second animation queue, in arrival order.
+  Done is irreversible; a successful special action auto-completes the month.
+- Timeout: unfinished players auto-buy the high-dividend ETF with 10% of
+  cash. Offline seats are played by a mid-skill, high-risk CPU until the
+  player reconnects and reclaims the seat.
+- Watchdog release in every phase: everyone leaves → dissolve at once;
+  all heartbeats silent 2 min → release; no human touch/key for 10 min →
+  release after a 1-minute warning any device can cancel by tapping.
 
-## Room data shape
-- 房間設定是固定欄位：目標金額、股息率、融資開關。共用對戰拆在 room_battle 與子表（玩家、部位、股票、歷史、紀錄、事件、結算卡、破產等），每欄命名、列舉白名單；rooms.version 指向唯一完整版本，新版先寫好再原子切換，讀者只看得到完整版本。
-- 行動佇列 room_turn_moves：一列一個回合行動，固定欄位（種類、交易方向、股票代碼、NT$ 金額、全平旗標、特殊行動 id），每按一次附一組去重標籤避免重試重複入列；行動隨房間/月份解散。
-- 每台裝置的座位標籤只放在該裝置記憶體；跳出或重新整理後，在這局進行中以同房號＋原名＋拿回碼回到座位（只用名字不行，名字對全房公開），回座後標籤與拿回碼輪替，房間結束即失效。座位與房主身分一律由伺服器依標籤判定，不信任裝置傳入的座位號。
-- 秘密欄位（計畫漲跌、新聞真假、他人股神情報）由伺服器依讀者過濾；結算者裝置在最後 20 秒取得結算所需秘密。
-- 房間是短命的：階段期限一到就解散、釋出名額，不累積歷史。同裝置/電腦對戰不進伺服器。
+## Room data
+- Room settings are fixed columns (goal, dividend rate, margin on/off).
+  The shared battle is split across `room_battle` and child tables
+  (players, positions, stocks, history, events, settlement, interaction
+  draws, reveals). `rooms.version` points at the one complete version;
+  new versions are written first, then switched atomically.
+- Every SQL statement binds at most 90 parameters (public database cap is
+  100); multi-row inserts chunk by derived columns-per-row.
+- Move queue `room_turn_moves`: one typed row per action with a dedupe tag
+  so retries never double-queue. Moves die with the room/month.
+- Identity: device tag lives in device memory only; the server derives seat
+  and host from it. Reclaiming a seat needs room code + original name +
+  return code; tags rotate on reclaim and expire with the room.
+- Secrets (planned moves, news truth, guru intel) are filtered server-side
+  per reader. The spectator screen sees public information only; the guru's
+  trades stay hidden until settlement.
+- Rooms are short-lived and leave no history. Local modes never reach the
+  server.
 
-## 角色行動更新（2026-12-23，Parker 採用柊豪建議）
-- 網紅兩角「跟教練上床」改為「金主暈船」＋「結婚（一次性）」：金主暈船可重複（36% 大轉帳 25～55 萬「等我離婚就娶你，先匯安家費」、30% 小額安家費 4～9 萬、24% 對方清醒翻臉 -8～18 萬、10% 被正宮抓包討錢 -12～30 萬；每用一次大轉帳 -2%、抓包 +2% 上限 26%）。結婚 25% 成功：聘金 35～75 萬＋配偶零用錢 1.5～3 萬/月（月底入帳），40% 拖延、35% 談崩 -8～18 萬，失敗可再談；成功後金主暈船永久關閉、不能離婚重結。
-- 公務員升等最多 3 次，實際職稱階梯：薦任科長（薦任第九職等，起步）→簡任專門委員（簡任第十職等，55%、月薪 +1.2 萬）→簡任副處長（簡任第十一職等，45%、+1.5 萬）→簡任處長（簡任第十二職等，35%、+1.8 萬）；升滿卡片鎖定，不會升了簡任又升簡任。職稱顯示在收入列與結算排名。
-- 新狀態走固定欄位：civil_promotions、spouse_allowance_ntd（migration 0013）。
-- 股票減檔（2026-12-23）：築間與統一超保留築間（統一超穩健型與富邦金波動帶完全相同、區隔小；築間寒流/食安梗與波動較有特色），retail 新聞效果併入餐飲（颱風外帶、聯名鍋物、選舉/觀光/解封改餐飲）。移除台灣50正二：大盤指數改純顯示（台積電 40～60%＋其他股，上方與結算顯示、不能買），喊盤/黑函/護盤打台積電仍拖動大盤顯示；股神情報只抽 8 檔個股。股票共 9 檔。
-- 生活風險（2026-12-23）：每人每月約 4%（職業病當月不疊加）抽角色專屬事件，金額右偏（skew 1.8）、扣款封頂不變負資產，結算雙語顯示。工程師被詐騙/外遇被抓/追撞、公務員酒駕/外遇/親戚跑路、富二代出車禍/仙人跳/合夥跑路、股神被騙/粉絲告/外遇、雞排王火災/食安/員工受傷、抖奶舊照瘋傳/跟蹤/補稅、跳舞頁面被惡搞/補稅/租約糾紛，兩位直播主另有「被騙炮，難過喝酒花錢」10～50 萬。期望成本約 1.2～3.1 萬/月（富二代最高）。
+## Game rules snapshot
+- 7 roles, 4 special actions each; promotions and job hops capped at 3.
+- 8 stocks (7 equities + high-dividend ETF); goals NT$12M / NT$20M.
+- News ~75% true with trend continuation; margin/short caps, chip-pool
+  impact 6% single / 10% monthly; bankruptcy resets to NT$100k.
+- Players at or below NT$1.5M net worth are protected from illness and
+  accident events.
+- Interaction cards every 3 months from month 3 (4–6 players: 2 drawn;
+  7+: 3 drawn): talisman, adult expo (-20%), travel expo (-15%).
 
-## Verification notes
-- 壓力與 edge case 測試（2026-12-22）：多房交疊對戰、輪詢風暴、房間上限競態、斷線/回座/接管競態、各階段同時到期、股神保密並發輪詢；引擎檢查 15,528 項與約 25 個伺服器情境全過。
-- 平衡（2026-12-22 晚）：只有 1,200 萬與 2,000 萬兩種目標，勝率約 21.5–28.7%，平均約 12.2–15.1 個月；OnlyFans 為每月 50 萬–150 萬不穩定被動收入；全角色有職業病風險。
-- 平衡（2026-12-23 全部改動後：金主/結婚/升等上限/減股/生活風險）：4 人全主力 AI、每模式 1,000 局，勝率 19.0–31.4%（1,200 萬：雞排29.6 股神26.0 抖奶26.2 跳舞25.1 公務員25.2 工程師23.5 富二代19.0；2,000 萬：股神31.4 雞排26.1 跳舞25.6 抖奶24.5 富二代23.9 公務員22.4 工程師21.0），平均 12.5（1,200 萬）/15.2（2,000 萬）個月；邏輯測試驗證升等上限、職稱階梯、婚後金主關閉、零用錢入帳。
-- 窮人保護（2026-12-23，Parker：「現金加股票總資產在150萬以下 不能發病或突發意外 不然很可憐」）：月底結算時淨資產（現金＋持股−空單負債）≤150 萬者，職業病與生活風險完全不觸發，隨機個人事件抽到扣款型（機車拋錨、被騙等）直接取消不重抽，好運事件機率不變。自己選的風險（貪污被抓、金主抓包、懷孕）照常。開局 50 萬的角色前期免疫，富二代 275 萬開局照常暴露，跌回 150 萬以下重新受保護。結算當下以收入/生活費入帳後的資產判定一次。
-- 股票再減檔（2026-12-23，Parker 追加：富邦金/中華資安留一個）：留富邦金（唯一 ★3 穩健股、籌碼池 18,000 萬最大，是台積電與 ETF 之外的防禦選項），移除中華資安（★4、19～41% 波動帶與華通/築間重疊）。股票共 8 檔（7 個股＋高股息 ETF），股神情報抽 7 檔個股。資安新聞效果併入低軌衛星（新聞傾斜最低的科技鄰居）：駭客攻擊改「駭客攻擊地面通訊站，低軌衛星備援需求爆增」（leo +34）、資安法改「國際海事新制上路，合規船隊搶單」（ship +28，航運傾斜次低）；其餘 cyber 溢出效果（黃仁勳夜市、AI 超級週期、緋聞、半導體禁令與 6 個經典事件）改 leo，疫苗認證的 cyber +6 移除。新聞總數與權重不變（34 則，id 穩定），伺服器 STOCK_CODES 同步移除 7765。
-- 平衡（2026-12-23 窮人保護＋8 檔後）：4 人全主力 AI headless 模擬，1,200 萬 800 局平均約 12.2 月、角色勝率約 20–31%（股神最高、富二代最低——富二代開局 275 萬即暴露於職業病/生活風險、其他人 150 萬以下免疫，相對被削弱，屬保護規則的必然結果）；2,000 萬 400 局平均 14.5 月。與改版前（12.5/15.2 月、19–31%）同級，未再調角色數字。
-- 工程師薪資階梯（2026-12-23，Parker：台商跳槽加薪最多三次、起薪 6 萬、一次 +1～2.5 萬；外商被裁自動降台商最高水平 12～14 萬；回台商後可再面外商、台商跳槽鎖定）：跳槽成功率 50%/40%/30%（第 1/2/3 次），每次 +1～2.5 萬右偏（平均 +1.6 萬、68% 落在 1～1.8 萬），跳滿月薪 9～13.5 萬（期望 10.8 萬），期望約 7.8 次行動跳滿——前期 EV 與接外包接近、後期外包勝出，不會無腦刷。失敗不扣次數、只花當月特殊行動。被裁回台商：月薪總額直接設為 12～14 萬右偏（平均 12.8 萬，千元精度），既有跳槽/證照加薪併入總額不疊加（tw_base_salary 存總額扣 salary_up 的差，salary_up 過大時底薪夾 0）；季分紅 29～47 萬不變，總待遇約 24.7 萬/月、略低於外商 25 萬。回台商後跳槽卡鎖定（顯示原因），刷題面外商照常開放，再被裁頂薪 12～14 萬重談。CPU EV 同步（跳槽用新成功率×平均 1.6 萬；外商混合待遇 24→24.7）。無 schema 變更（沿用 job_hops / tw_base_salary_wan / salary_up_ntd 固定欄位）。
-- 花邊文案池（2026-12-23，Parker：「全採用做文案池 也可以用更多類似風格套用到每個角色花邊相關的信息」；柊豪經大胖提供的三批成人文案——金主暈船進階、翻車、OnlyFans、特殊行動/結婚、股市雙關、場景劇共約 45 句全採用）：每個花邊結果隨機抽一句，成功/翻車分池，稀有句權重 0.25（約四分之一機率），中英成對。套用範圍：金主暈船四結果（大轉帳含股市雙關＋場景劇＋賣包護盤，抖奶/跳舞各有專屬句；小額、清醒翻臉、被正宮抓包各一池）、結婚三結果（婚前協議、離婚贍養費競價改寫入談崩）、OnlyFans 每月一句＋懷孕/家人支持/家人心疼開場池、跟女友上床（五個男角色各有場景池＋岳父/紅包/懷孕結果池，蓋棉被動畫字幕也依角色抽）、各角色花邊生活風險（工程師/公務員/股神外遇、富二代仙人跳、抖奶舊照/跟蹤/被騙炮、跳舞頁面惡搞/被騙炮各 3～4 句）、富二代派對找金主、網紅訂閱/業配/爆紅/商演、放黑函成功八卦加料（小三懷孕改寫，不宣稱協調費入帳）。文案不寫金額/機率，數字仍由原結果句呈現；所有機率與金額不變。雞排王原本沒有花邊生活風險，補「外遇被抓包」一則，帳單 16～65 萬取原池平均，期望成本不變（池平均帳單均值 33.29→33.3 萬）。無 schema 變更（結果文字走既有固定欄位）。
-
-- 互動卡（2026-12-23，Parker 規格＋追加玉石俱焚 20%）：每三個月結算跳出（第 3/6/9/12 月…，Parker 追加改頻率），2～3 人沒有、4～6 人隨機 2 人抽、7 人以上 3 人抽，兩種卡隨機可重複，達標結算不抽。🧿護身符下月生效：壞事件機率減半（特殊行動成功率型失敗機率減半、職業病/生活風險/突發負面事件/外商裁員/OnlyFans 懷孕與被發現機率減半）、損失減半（特殊行動淨虧損退一半，投資型購買與黑函/護盤/彩券成本不退；職業病/生活風險/突發損失帳單減半）；也可 10 萬硬賣給現金 ≥20 萬的人，不得拒絕、效果歸買家、不疊加。🎪玉石俱焚：邀一人看成人展不得拒絕，兩人各消費資產 20%（正現金與多單股數 ×0.8，負現金不變、空單不 cut，淨資產 ≤0 不扣；Parker 確認融資情況），接下來兩個月不發職業病。抽卡揭示與每次選擇結果播 4.5 秒動畫（成人展主視覺用 Parker 自行生成提供的圖（client/src/assets/expo-poster.jpg，Adult Only 海報）；先前附圖生成新圖被圖像工具安全檢查擋下，未重試）。同裝置持卡人依序在結算畫面選；連線持卡人各自裝置同時選（typed interact 行動：目標座位欄位，空=自己戴），伺服器蓋 60 秒期限，driver 套用、離線/逾時自動處理（護身符自己戴、玉石俱焚拉最有錢的人；CPU 持卡賣給現金最多者/拉最有錢的人），全員選完才能進下個月（伺服器擋未選完進月）。新狀態走固定欄位：talisman_month、expo_shield_until_month、room_battle_interact_draws、interact 期限欄位（migration 0014）。
-- OnlyFans 門檻與揭曉（2026-12-23，Parker 追加）：解鎖門檻由他人達目標 80% 改為任一玩家（含本人）達 73%（決勝圈同步）。懷孕／被家人發現結果當下不公布（開拍只顯示收入），在當月結算以 4.5 秒動畫向全場揭曉，排在互動卡抽卡動畫之前；連線版揭曉內容走固定欄位 room_battle_onlyfans_reveals（migration 0015），月中伺服器對一般讀者遮蔽、結算畫面公開，driver 拿不到時伺服器保留同月已存揭曉。
-- 玉石俱焚旅遊展變體（2026-12-23，Parker 追加）：抽到玉石俱焚時再擲一次，成人展 20%／旅遊展 15% 各半（護身符仍佔一半）；旅遊展現金與股數 ×0.85（負現金不變、淨負不扣）、同樣兩個月免職業病，動畫用生成的旅遊展插圖（client/src/assets/travel-expo.webp，青綠海報）與成人展粉紅海報區隔。卡片型別走固定列舉 expo-travel，抽卡當下就公布是哪一種。
-- 成人展主視覺換圖（2026-12-23，Parker：「用這張當成人展動畫示意」）：改用 Parker 提供的「狂野夜」海報（workspace/user/files/5800_2_06wj.jpg 複製為 client/src/assets/expo-poster.jpg），海報框改深酒紅底＋金邊配合圖面；旅遊展青綠海報不變。
-- 事件專屬圖（2026-12-23，Parker 追加，依柊豪規格：清涼不露點、絲襪只用對場景、每事件統一配色）：生成兩張 2×2 圖版裁出 8 張專屬圖接特殊行動動畫舞台（圖鋪滿由遠至近推近＋道具浮底＋配色框）——抖奶訂閱（紫粉）/美妝業配（粉白）/爆紅影片（紅橙）/OnlyFans（深紫金，結算揭曉圖同步換）/金主暈船（酒紅金）/結婚（白金），跳舞商演（白粉，絲襪只出現在舞台裝）/金主暈船（酒紅金）。第三張圖版（跳舞結婚/富二代派對/溫泉約會）被圖像工具安全檢查擋下，未重試：跳舞結婚與富二代派對先用角色圖＋白金/金黑事件框，溫泉約會維持蓋棉被場景，待 Parker 提供圖或改天再生成。成人展主視覺換「狂野夜」海報並改由遠至近 zoom in（4.5 秒 scale .42→1.09）。
-- 事件圖真人寫實風（2026-12-23，Parker 採用柊豪建議「不要動漫頭」）：三張 2×3 圖版裁出 18 張寫實事件圖接特殊行動動畫舞台——富二代跟爸伸手/幣圈梭哈/超跑出租店（金黑框）、股神訂閱群/開課/槓桿當沖（綠框）、雞排王開分店/新口味/夜市王（橘框）、跳舞妹政府標案（青框）/爆紅舞蹈（紅橙框）/結婚專屬圖（白金框，取代角色圖）、五個男角色跟女友上床各一張真人蓋棉被照（玫瑰框，取代卡通 SVG 場景，字幕沿用各角色文案池雙語；SVG 僅作無圖時 fallback）。旅遊展主視覺換寫實展場照（飛機模型＋攤位＋行李箱，取代扁平插圖）。工程師/公務員六個特殊行動的圖版被圖像工具安全檢查擋下，未重試，暫維持道具動畫＋寫實角色圖，待 Parker 提供圖或改天再生成。玩法數字與機率不動。
-- 文案維持遊戲內用語；玩法數字與機率不動。
-- 連線開局修復＋交易同視野（2026-12-25，大胖 QA：雙人鎖角後短暫進第 1 月又退回選角、倒數續跑、房間解散；柊豪嫌買股上下滑）：開局競態修復——舊版本 poll 回應直接忽略（版本只進不退）、全員鎖定且本機已開局時 poll 不再顯示選角畫面、送出成功把畫面帶回對戰、被拒時採用伺服器版本重試並跳提示（不再靜默重試到解散）、名單在開局後變動（鎖定者離開）以最新名單重建第 1 月；伺服器在最後一人鎖定當下給滿 60 秒開局窗並開啟 grace（房主裝置沉默 8 秒後新鮮玩家可接手開局）。連線選角卡富二代起始金依目標顯示（1,200 萬模式 275 萬、2,000 萬模式 300 萬，與實際發的現金一致）。交易頁選股下單同視野：下單面板內 8 檔選股格（名稱/現價/上月漲跌/持倉標記）直接在金額與買賣鍵上方，點選即下單；額度盒移到買賣鍵下方；手機版行情表點選自動捲回下單面板；手機交易面板間距收緊，選股格與下單鍵同屏。玩法數字與機率不動。
-- 連線對戰一致性修復（2026-12-26，大胖第三次 QA：兩邊進不同第 1 月、房主交易約 15 秒後被還原、完成數不共享、拿回座位又生成新第 1 月）：根因是送出被拒時裝置把「畫面上的版本」往前推、卻沒把房間的對戰顯示出來，之後房間以為該裝置已有最新對戰而不再送出，分歧的本機第 1 月便一直玩下去、甚至覆寫房間對戰。修復：畫面版本與已知房間版本分開追蹤，本機生成、房間尚未接受的第 1 月獨立追蹤；畫面還沒顯示房間對戰的裝置不得送出對戰、不得驅動佇列行動、不得結算，下單/特殊/完成/互動卡先跟上房間進度；送出被拒改為強制抓取並顯示房間對戰；回座/加入先丟棄舊畫面再顯示房間對戰；回到前景先顯示房間對戰再送出；伺服器加連續性檢查（同月同新聞同月初價、新月承接結算價格/現金/部位），分歧的對戰即使版本對齊也拒絕覆寫；送出回應帶伺服器蓋章的月時鐘/互動期限給送出者。玩法數字與機率不動。雙客戶端 action 情境驗證：同新聞同價格進同一局、分歧送出被拒、交易與完成數共享、拿回座位顯示同一版本。
-- 全面測試重跑（2026-12-26，Parker：「再幫我跑一次這些測試，最重要的還是遊戲內的隨機行為測試一定要過」）：引擎無頭測試三組種子共 72 局、約 9,874 個隨機行為組合（4–6 人隨機角色、買/賣/做空/回補/特殊行動/完成/逾時/CPU 代打交錯送出，每步核對現金增減=成交額、部位、淨資產重算、排行榜順序與顯示金額、完成數），每組約 85–93 萬項檢查全過；互動卡三種各約 1/3（600 抽：護身符 188／成人展 182／旅遊展 230）、護身符保留/硬賣/買家現金門檻、玉石俱焚 20%/15% 扣減與免疫、OnlyFans 73% 解鎖與被動收入、破產重置/維持率去槓桿、媽媽管控（擋非 ETF/融資/做空、放行 ETF 現金買/賣出/回補/安全特殊行動）、結算價格與明細加總/冪等、窮人保護 200 次零觸發、股神保密顯示、7 角色各 4 特殊行動全可執行。伺服器 action 情境約 45 項全過：開房、5 客人同時加入座位不重複、第 7 人滿房、同名擋下、錯房號、觀眾席與第二觀眾擋下、重連、拿回座位輪替標籤、非房主開始/關房被擋、單人開始被擋、回大廳清鎖、≤4 人角色唯一、6 人同角色上限 2、隨機鎖角、全員鎖定後遲到加入被擋、客人搶記錄開局被擋、房主記錄對戰落地且客人看到同一局（計畫漲跌/新聞真假遮蔽、股神情報僅本人）、行動佇列去重與 driver 專屬 pendingMoves、分歧對戰被連續性檢查拒絕、交易與完成數共享、月中完成後 undone/錯月份被擋、離開標記、大廳房主轉移與座位重編、關房解散。測試抓到並修復四個 bug：賣出/回補未知股票代碼會讓 driver 批次崩潰（guard 順序）、未知代碼事件會毒化對戰記錄（事件 code 改 null＋序列化白名單）、完成後再操作與賣/空/回補失敗的拒絕事件缺原因（popup 只顯示泛用訊息）、拒絕原因的雙語打包文字在 popup 兩種語言一起顯示（改以 tr() 解包）。玩法數字與機率不動。
-- 進房與特殊行動修復（2026-12-26，房 4177：有人進不去、特殊行動按了沒反應）：同名加入自動加序號（預設名撞名不再擋人，拿回座位仍走拿回碼）；選角階段全員鎖定後晚到者仍可加入並重開選角窗；大廳沉默逾 2 分鐘的幽靈座位讓給在場的朋友；特殊行動一律排入當月行動佇列依序執行，不再被「跟上進度」提示擋下。玩法數字與機率不動。
-- 五人不同步加入模擬（2026-12-26，Parker：「開5個agent幫我測五個人連線的模擬，不同步的時間連進去房間」；以 5 組裝置標籤在 sandbox 依序間隔加入）：A 開房（座位0），+8 秒 B 同預設名加入自動變「玩家2」（座位1），+11 秒 C 同名變「玩家3」（座位2），+9 秒阿哲（座位3）；房主先開始選角、A/B 先鎖角，E 小美在選角中途晚到仍成功加入（座位4，選角期限順延）；C/D/E 間隔鎖角，E 與 A 同選工程師（5 人局上限 2，允許），全員鎖定。5 台裝置依序輪詢看到的名單/角色/鎖定/階段/期限完全一致，各自座位正確；B 以同裝置標籤重連回原座位不多開座位，錯房號回 not_found。測試房已關閉釋出名額。玩法數字與機率不動。
-- 連線流程標記（2026-12-26，Parker：連線、選角色、開局附近要有紀錄可查實際發生什麼事）：每台裝置在加入／選角鎖定／全員鎖定／開局記錄與確認等時刻，以固定欄位（事件名、座位、階段、版本、短錯誤碼、耗時）標記房間流程 room_flow_marks，伺服器也標記開局記錄落地或被拒；不含名字、裝置標籤、拿回碼或自由文字，一天後清除。房主或擁有者可用 listRoomFlowMarks 讀回，查開局卡在哪一步。開局仍只有房主（或指定救援座位）記錄初始盤面，其他人等伺服器確認後才進遊戲。
-- 開局卡住減負＋log 可讀（2026-12-26 晚，大胖第五次複測房 3457／6017 卡「開局同步中」；Parker 問「能看到回傳log?」）：公開連結房間的 flow marks 存在公開部署的資料庫，本機 app.db 與 sandbox 都是空的，agent 這邊讀不到那兩房的紀錄（listRoomFlowMarks 回 owner_or_host_only 且無事件）——log 有回傳，但讀取端不在同一部署。修復分兩邊：(1) log 改房間成員可讀（marks 無名字/標籤/拿回碼），選角/大廳加「流程紀錄」按鈕，房主與客人都能直接在畫面上看 join/鎖角/開局事件與錯誤碼截圖回報；(2) 開局 record 減負——getRoom/updateRoomBattle 未到期不付 expiry purge 掃描、心跳寫入節流 2s→4s、flow mark prune 節流＋created_at/expires_at index、init_recorded mark 併入 record batch、updateRoomBattle 移出 per-room lock（version claim 原子，重試不再排在已 timeout 的前一次後面）、救援開局 45s→20s、client mark 延後 3s 不跟 init record 搶、init 送出中暫停本機 poll、失敗重試 backoff 2.5s→4s。玩法數字與機率不動；仍只有房主（或指定救援座位）記錄初始盤面，確認後才進遊戲。
-- 五人同房完整對局實測（2026-12-26 晚，Parker：「真的開個4到5個agent去連同一個房間進行遊戲測試」；本 builder 不能再開子 agent，以 5 組獨立裝置標籤在 sandbox 並發呼叫同一房的 server actions，另以 audit 瀏覽器真實操作房主開房畫面）：房 8260——A 開房，B/C/D/E 同時加入座位不重複（A0/C1/D2/E3/B4），房主開始選角，5 人同時鎖角全過（A/B 同選工程師，5 人局上限 2 允許），客人搶記錄開局被擋（not_your_turn），房主記錄初始盤面落地 v1，5 台同時輪詢皆 playing／第 1 月／同新聞同價格，股神情報只有股神本人看得到、計畫漲跌全員遮蔽。5 人同時送出買進（房主＋股神）／做空／特殊行動（新口味）／完成，行動佇列 5 筆依伺服器時間排序只有 driver 看得到，driver 套用記錄 v2 後客人看到完成數 2/5、特殊行動公開、股神財務仍凍結在月初；其餘 3 人同時按完成，driver 記錄 v3 全員完成待結算、v4 結算畫面（台積電 1080→1134）、v5 第 2 個月，5 台輪詢皆 v5 playing。flow marks 顯示 init_rejected（客人搶開局）與 init_recorded（房主 v1）。第二房 5464 再測並發開局：5 人同時加入、同時鎖角，房主記錄開局與其他 4 台輪詢同時發出，5 台皆進 playing v1 同新聞同價格，無卡選角。兩間測試房皆已關閉釋出名額。玩法數字與機率不動；公開連結部署與 sandbox 是不同資料庫，公開版仍需 Parker Sync 後與朋友實測確認。
-- init 送出確認再修（2026-12-27，大胖第六次複測房 6314／2114：init_send_failed 約 900ms 反覆、停在 picking v0）：開局改走專用 compact action `recordInitBattle`——只送第 1 個月非預設欄位（新聞／計畫漲跌／開盤價與歷史／起始現金／股神情報與凍結帳／開局 log，5 人約 3.9KB，舊全量約 11KB），server 以 battleSchema 預設值展開成同一份完整盤面再走共用 recordBattle（writer 選舉／version claim／batch 不變）；回應欄位全必填（recorded／alreadyRecorded／monthDeadlineAt），updateRoomBattle 回應 deadline 欄位也改必填 nullable，杜絕回應驗證讓已落地記錄讀成失敗。冪等確認：重送已落地的 init 回 alreadyRecorded＋現行版本，client 抓伺服器盤面顯示、不把本機月 1 當已確認；送出逾時／回應遺失時 client 先 poll 確認是否已落地，仍在 picking 才重試（timeout 10s→6s、backoff 4s→1.5s）。一般 battle record 送出前 strip 預設值欄位＋浮點四捨五入（秘密欄位的 null＝保留伺服器秘密，永不 strip）。flow 錯誤碼改帶 status／平台 code／首個驗證欄位路徑（如 s400_battle_players_0_…），下次卡住截圖即可定位。sandbox 五人實測房 3831：客人搶記錄被擋 not_your_turn、房主 compact init 落地 v1 recorded、同 base 重送回 alreadyRecorded v1、房主／客人 poll 皆 playing 第 1 月同新聞同價、股神情報僅股神可見、計畫漲跌遮蔽；stripped 一般 record 落地 v2 且回應欄位齊全；測試房已關閉。玩法數字與機率不動；公開連結仍需 Parker Sync 後實測。
-- Sync 發布檢查再收斂（2026-12-28，Parker 多次 Sync fail，檢查回 unsupported external storage）：全域掃描確認無任何外部儲存／外連（無 localStorage/sessionStorage/cookie/fetch/WebSocket/URL 字串，套件只有 SDK/React/Drizzle）。最像外部儲存的表面收掉：flow marks 改隨房間解散（到期釋出、關房、最後一人離開、孤兒掃描都刪，不再留一天）、不存在的房號不寫 mark、listRoomFlowMarks 移除 owner 外部讀取、只限房內裝置讀；space.json 描述明寫房間短命解散、無帳號無存檔。玩法數字與機率不動；房內「流程紀錄」按鈕照常可用。
-- init 409 根因修復（2026-12-28，大胖第七次複測房 2279／9510：compact init 仍 init_send_failed s409_action_outcome_unknown 約 1.5 秒反覆、停在 picking v0）：公開部署的資料庫每句 SQL 的 bound parameter 上限是 100，sandbox 資料庫上限高得多，所以同一份 record 在 sandbox 永遠過、公開版永遠 throw 成 409。compact 只縮小了 client 送出的 payload，server 展開後寫入的列數沒變：玩家列 62 欄 × 5 人＝310 個參數一句、開局股價歷史 5 欄 × 64 列＝320 個，整批 batch throw、舊 retry 路徑刪 20 表再 throw 一次。修復：battleVersionStatements 所有多列 insert 依欄數切 chunk（每句 ≤90 參數，玩家一列一句、歷史 18 列一句、事件 3 列一句等），列與 batch 原子性不變；record batch throw 改回明確拒絕 record_failed（附 init_rejected flow mark）永不 throw，orphan 版本才刪列重試一次，已落地版本清掃失敗不影響已落地 record；init claim 競態落敗但盤面已落地時回 alreadyRecorded 確認。purge 刪 flow marks 的 id 清單同步 chunk。sandbox 五人實測房 5218：compact init 落地 v1 recorded、同 base 重送 alreadyRecorded、客人 poll 拿到完整第 1 月（秘密遮蔽、歷史 8 點齊全）、driver 一般 record（部位＋4 事件）落地 v2，測試房已關閉。玩法數字與機率不動；公開連結仍需 Parker Sync 後實測，預期 flow log 出現 init_recorded／init_confirmed 而非 s409。
-- Code review 與修復 plan（2026-12-28，Parker：「先做 code review 和修復 plan」；柊豪建議停盲測、先 review）：完整結論在 CODE-REVIEW.md。量測（harness 數 statement/params）：中局 record batch 約 52–58 句、events 欄數手算 30 實際 31 使 chunk 綁 93 params（公開版上限 100、自訂 ≤90 被違反）。P0 已修五項：chunk 欄數改自動推導（max params 回 90）、join 與 init record 競態雙邊 guard（claim 要求 roster 人數、join insert 後重查 phase 自刪）、名字 markup 消毒（`<script>` 曾使 init 永遠 bad_state）、rematch 先清鎖再翻 picking + startPicking 清舊鎖、purge turn moves 以 id chunk 刪除。P1（events/log/history 保存上限、poll 與 serialize 減負、flow marks 單房上限）與公開版一次受控驗證 protocol 寫在 CODE-REVIEW.md；公開版仍待 Parker Sync 後依 protocol 驗證一次，卡住只截流程紀錄、不連續重試。玩法數字與機率不動。
-- 連線架構圖（2026-12-29，Parker：「把目前連線機制 連線設計框架畫給我跟Ken看」）：首頁與連線面板加「連線架構圖」按鈕，開全螢幕唯讀圖解（client/src/architecture.ts，雙語、不用進房、不發請求）：一句話結論（每台跑引擎、伺服器只做裁判、driver 套用發布、每秒輪詢）、拓撲（6 手機＋1 觀戰 ⇄ 15 actions ⇄ 25 表）、生命週期與期限、開局單一生成＋compact init＋版本搶佔＋救援座位、每月佇列→driver 依伺服器時間套用→v+1 發布→3 秒動畫佇列、driver/settler 選舉與 CPU 接管、保密矩陣、一致性（樂觀鎖、SQL ≤90 切分、冪等重試、流程紀錄）、已知限制與待議（P1 負載、單 isolate 鎖、driver 信任邊界、流程紀錄上限、公開連結開局未驗證與受控測試判讀標準）。數字對照 online.ts／actions.ts／battle.ts／schema.ts／CODE-REVIEW.md；玩法與連線行為不動。
-- 連線架構 .md 下載（2026-12-29，Parker：「幫我把連線設計架構以.md或是.pdf形式傳給我以及Ken」）：架構圖內容整理成 repo 根目錄 `CONNECTION-ARCHITECTURE.md`（一句話結論＋拓撲圖、生命週期、開局、每月同步、選舉接管、保密矩陣、一致性、已知限制、檔案對照、受控驗證 protocol 摘要），遊戲內架構圖頂部加「下載 .md」按鈕（header 與圖解上方各一），由內嵌副本 `client/src/architecture-doc.ts`（與根目錄 .md byte-identical）在本機記憶體組檔下載 `dominate-tw-stock-connection-architecture.md`，不發請求、不存裝置；下載被擋的裝置可展開 readonly 全文選取複製。Parker 與 Ken 開同一公開連結進架構圖即可各自下載轉傳；玩法與連線行為不動。
-- 房間 watchdog 釋放（2026-12-29，Parker：「若偵測的房間所有人都離開 或是 watchdog 房間 10 分鐘沒有任何人為觸控操作（每個人都在發呆）也自動釋出房間資源」）：三層釋放疊在階段期限上、所有階段適用——(1) 全員按離開立即解散（既有 leaveRoom，補齊大廳最後一人離開時觀戰列/佇列未刪）；(2) 所有裝置（玩家＋觀戰）心跳沉默 2 分鐘視為全員關掉遊戲，purge 掃描時釋放（有人回來輪詢就不算消失，短暫斷線/鎖屏不誤殺）；(3) 10 分鐘無人觸控/按鍵釋放：`rooms.last_human_activity_at`（migration 0020，舊房回填 migration 當下給滿 10 分鐘窗）只由真人操作刷新——client 在 getRoom 輪詢夾帶距上次 pointer/key/wheel 的時間（相對值，時鐘偏差造不了假），加入/鎖角/下單/開始/重賽等真人 action 在 server 端刷新；輪詢、心跳、driver 發布盤面永遠不刷新，所以全員開著畫面發呆也會釋放。釋放前 1 分鐘 bar 警告倒數、任一台點畫面保留；被閒置釋放的裝置收到 idle_released 明確訊息。釋放 claim 原子重查條件（觸控/心跳剛落地就救回房間），子列以捕捉 id chunk 刪除、房號回收不誤刪。架構圖與 CONNECTION-ARCHITECTURE.md（含內嵌下載副本）同步記載；玩法數字與機率不動。
+## Verification
+- Engine headless tests and balance simulations: win rates roughly
+  20–31% per role, average game ~12 months (NT$12M) / ~15 months (NT$20M).
+- Server scenarios cover join races, seat reclaim, role-lock limits,
+  secrecy, move dedupe, divergent-battle rejection, and watchdog release.
+- Public-link start is verified by one controlled 4–6 player test only;
+  see `CODE-REVIEW.md` for the protocol. Connection design:
+  `CONNECTION-ARCHITECTURE.md`.

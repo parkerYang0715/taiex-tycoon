@@ -3853,7 +3853,7 @@ export function initOnline(bridge: GameBridge, roleImgs: Record<string, string>)
       </div>
       <div class="name-grid" style="grid-template-columns:minmax(160px,320px);margin-top:14px">
         <div><label for="onlineName"><span class="zh-only">你的名字</span><span class="en-only">Your Name</span></label>
-        <input id="onlineName" maxlength="12" value="${esc(enteredName)}" placeholder="${L("例如 Parker", "e.g. Parker")}">
+        <input id="onlineName" maxlength="12" value="${esc(enteredName)}" placeholder="${L("例如玩家1", "e.g. Player 1")}">
         <div class="dim" id="onlineNameHint" style="font-size:.82rem;margin-top:3px"><span class="zh-only">最多 12 字；同名會自動加序號加入</span><span class="en-only">Max 12 characters; duplicate names get a number suffix</span></div></div>
       </div>
       <div class="ol-menu-actions">

@@ -1,7 +1,7 @@
 # Dominate TW Stock Online — Code Review 與修復 Plan
 
 2026-12-28。背景：公開連結開局連續七次複測失敗（init_send_failed /
-s409_action_outcome_unknown），sandbox 測試卻一直全過。柊豪建議停止盲測、
+s409_action_outcome_unknown），sandbox 測試卻一直全過。A reviewer suggested stopping blind retests and
 先 review code 再 plan 修復。本文件是那次 review 的結論：查了什麼、找到
 什麼、已經修了什麼、還沒修的排什麼順序、公開版下一次怎麼驗證才算數。
 
@@ -174,7 +174,7 @@ typecheck 過、sandbox 五人流程（見下）。
 
 1. Sync 前：harness max params ≤ 90、typecheck、sandbox
    五人開局+交易+結算 smoke 全過。
-2. Parker Sync 後，4–6 人開一間公開房，照固定腳本走：
+2. After sync, 4–6 人開一間公開房，照固定腳本走：
    錯開加入 → 鎖角 → 開局 → 每人 month 1 交易/特殊/完成 →
    結算 → month 2 開始。不要中途重開房重測。
 3. 判讀標準：flow log 出現 init_recorded / init_confirmed /

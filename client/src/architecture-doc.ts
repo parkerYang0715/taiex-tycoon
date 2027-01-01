@@ -1,5 +1,5 @@
 /* Embedded copy of CONNECTION-ARCHITECTURE.md (repo root), served
- * by the architecture overlay's download button so Parker and Ken
+ * by the architecture overlay's download button so players
  * can save / forward the connection design as a .md file from any
  * device on the public link. Keep the two byte-identical: edit the
  * root .md, then regenerate this file from it. No requests, no
