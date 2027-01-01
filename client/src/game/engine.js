@@ -6786,8 +6786,7 @@ $("drawExitBtn").addEventListener("click", exitDrawToSetup);
 $("nextMonthBtn").addEventListener("click", ()=>{
   if(G.winner){ playWinAnim(); return; }
   if(interactPending()){ renderInteractPanel(); return; }
-  if(G.mode==="online" && window.__onlineCanAdvanceMonth &&
-     !window.__onlineCanAdvanceMonth()) return;
+  if(G.mode==="online" && !window.__onlineCanAdvanceMonth?.()) return;
   G.month++; startMonth(); showScreen("screen-game");
 });
 let settleLeaveArmed = false, settleLeaveTimer = null;
