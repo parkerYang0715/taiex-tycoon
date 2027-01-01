@@ -2782,6 +2782,7 @@ function remainingText(): string {
      the init window forward while anyone polls — show that, not a
      countdown to dissolution. */
   if (room.phase === "picking" && room.graceUsed &&
+      room.startupStatus !== "failed" &&
       room.players.length >= 2 && room.players.every((p) => p.locked)) {
     return L("開局中…", "starting…");
   }
@@ -2864,9 +2865,12 @@ function updateTimeoutBanner(): void {
   banner.classList.remove("hidden");
   banner.classList.toggle("final", rem <= FINAL_MS);
   banner.textContent =
-    phase === "picking" && room?.graceUsed
-      ? L("⚠ 全員已鎖定，開局中…",
-          "⚠ Everyone locked — starting…")
+    phase === "picking" && room?.startupStatus === "failed"
+      ? L("⚠ 開局失敗：房主可返回大廳重新選角，或離開房間",
+          "⚠ Startup failed — host can go back to the lobby, or leave")
+      : phase === "picking" && room?.graceUsed
+      ? L("⚠ 全員已鎖定，伺服器正在準備盤面…",
+          "⚠ Everyone locked — server is preparing the board…")
       : phase === "picking"
       ? L(`⚠ 選角剩 ${sec} 秒，未鎖定者將自動隨機鎖定`,
           `⚠ Picking ends in ${sec}s — unlocked players auto-random-lock`)
@@ -3050,7 +3054,7 @@ function renderLobby(): void {
      old button, release on the new one) and reset focus. When only
      the clock moved, update the countdown text in place instead. */
   const sig = JSON.stringify([
-    room.phase, room.graceUsed, room.spectatorCount, room.settings,
+    room.phase, room.graceUsed, room.startupStatus, room.spectatorCount, room.settings,
     seatInfo.mySeat, seatInfo.isHost, seatInfo.isSpectator, returnCodeShown(),
     selectedRole, notice, busyAction, armTag, game.isEN(),
     localInitBaseVersion != null, flowLogOpen, flowLogText,
@@ -3105,11 +3109,14 @@ function renderLobby(): void {
     : "";
   const starting = picking && room.players.length >= 2 &&
       room.players.every((p) => p.locked)
-    ? `<p class="ol-locked" role="status">⏳ ${localInitBaseVersion != null
-        ? L("開局同步中：正在同步盤面，確認後自動進入遊戲…",
-            "Starting: syncing the board with the room — the game opens automatically once confirmed…")
-        : L("開局同步中：等房主同步盤面，確認後所有人自動進入同一局…",
-            "Starting: waiting for the host to sync the board — everyone enters the same game once confirmed…")}</p>`
+    ? room.startupStatus === "failed"
+      ? `<p class="ol-locked" role="status">⚠ ${seatInfo.isHost
+          ? L("開局失敗：伺服器多次準備盤面都失敗。按下方「返回大廳」可清除鎖定、重新選角；也可以離開房間。",
+              "Startup failed: the server could not prepare the board after several tries. Tap Back to Lobby below to clear locks and pick again, or leave the room.")
+          : L("開局失敗：伺服器多次準備盤面都失敗。等房主返回大廳重新選角，或先離開房間。",
+              "Startup failed: the server could not prepare the board after several tries. Wait for the host to go back to the lobby and pick again, or leave the room.")}</p>`
+      : `<p class="ol-locked" role="status">⏳ ${L("伺服器正在準備盤面，確認後所有人自動進入同一局…",
+            "Server is preparing the board — everyone enters the same game once confirmed…")}</p>`
     : "";
   el.innerHTML = `
     <div class="panel ol-panel">
@@ -3120,7 +3127,7 @@ function renderLobby(): void {
           ${seatInfo.returnCode ? `<div class="ol-return-code">🔑 ${L("你的拿回碼", "Your return code")} ${returnCodeHtml()}<div class="ol-return-code-note">${L("這局進行中若跳出／重新整理，同房號＋原名＋這組碼可立即回到座位（房間結束就失效）。只用名字不行，先記下這組碼。", "If you bounce out or refresh during this game, room + original name + this code returns to your seat instantly (it expires with the room). Name alone is not enough, so note the code down.")}</div></div>` : ""}
         </div>
         <div class="ol-meta">
-          <div>⏱ ${picking ? L("選角剩", "Picking") : L("大廳剩", "Lobby")} <span data-countdown>${remainingText()}</span> <span class="dim">${room.graceUsed ? L("，全員已鎖定，開局中", "— everyone locked, starting") : picking ? L("，未鎖定自動隨機", "— unlocked auto-random") : L("，未開始將解散", "— releases if not started")}</span></div>
+          <div>⏱ ${picking ? L("選角剩", "Picking") : L("大廳剩", "Lobby")} <span data-countdown>${remainingText()}</span> <span class="dim">${room.startupStatus === "failed" ? L("，開局失敗", "— startup failed") : room.graceUsed ? L("，全員已鎖定，伺服器正在準備盤面", "— everyone locked, server is preparing the board") : picking ? L("，未鎖定自動隨機", "— unlocked auto-random") : L("，未開始將解散", "— releases if not started")}</span></div>
           <div>👁 ${L("觀戰", "Spectators")} ${room.spectatorCount}</div>
           <div>${room.settings ? `${L("目標", "Goal")} ${room.settings.goal === 20000000 ? "2,000 萬 / NT$20M" : "1,200 萬 / NT$12M"}` : ""}</div>
         </div>

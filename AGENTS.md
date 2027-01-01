@@ -102,14 +102,25 @@ before reporting. Note the gate result can lag or flip between
 rebuilds of identical code — re-check after the final build,
 twice, spaced minutes apart, and tell the user to sync promptly
 while it is clear.
+- Server startup is explicit: `rooms.startup_status`
+  (idle/preparing/failed) + `startup_attempts` cap month-1
+  generation at 5 tries in `startRoomBattle()`; `getRoom` reports
+  it, the picking screen says the server is preparing the board
+  (never waiting-for-host sync), failed shows host back-to-lobby /
+  leave guidance, and the purge returns a failed picking room to
+  the lobby (locks cleared) at its grace deadline instead of
+  rolling grace forever.
 - Move acceptance and month closure are atomic both ways:
   `submitTurnMove` inserts only while the room's current battle
   still accepts moves for that month (settlement winning the
   race returns `month_over`, never a move id), and a record
   that closes the month (pendingSettle / settle / win / next
   month / final) cannot claim while accepted moves for that
-  month are unapplied and not in its applied ids — the driver
-  refetches the queue, applies them, and retries.
+  month are unapplied and not in its applied ids — this guard
+  lives in `publishServerBattle()`'s claim batch (NOT EXISTS
+  unapplied moves for the closing month excluding applied ids),
+  returns `moves_pending`, and `tickRoomBattle()` reloads the
+  queue and retries (depth-capped).
 - Final settlement counts as done only when the board on screen
   is the server-confirmed final board (`finalSettleConfirmed()`);
   `settling` serializes attempts and the done flags are set

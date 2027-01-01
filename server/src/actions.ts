@@ -84,7 +84,8 @@ async function runStatements(
 }
 const LOBBY_TTL_MS = 15 * 60 * 1000;
 const PICKING_TTL_MS = 2 * 60 * 1000;
-const PICKING_GRACE_MS = 60 * 1000; /* host-init window after auto-lock */
+const PICKING_GRACE_MS = 60 * 1000; /* server-start window after auto-lock */
+const STARTUP_MAX_ATTEMPTS = 5; /* month-1 generation tries before failed */
 const BATTLE_TTL_MS = 2 * 60 * 60 * 1000;
 const FINAL_REVEAL_MS = 20_000; /* settler gets secrets/unfrozen battle */
 const STALE_MS = 8_000; /* host considered gone for final-settle election */
@@ -367,6 +368,43 @@ async function purgeExpiredInner(ctx: Ctx, now: number): Promise<void> {
       if (claimed[0]) {
         await autoLockUnlocked(ctx, room.code, now);
         await startRoomBattle(ctx, room.code);
+      }
+      continue;
+    }
+    if (expired && !idle && !allGone &&
+        room.phase === "picking" && room.graceUsed === 1 &&
+        room.startupStatus === "failed") {
+      /* Startup gave up (attempt cap hit): do not roll the grace
+         window forward forever behind an endless "starting…".
+         Send the room back to the lobby with locks cleared, the
+         same state the host's Back to Lobby button produces, so
+         picking can simply start again. Claimed atomically so
+         only one purge clears the roster. */
+      const back = await db
+        .update(schema.rooms)
+        .set({
+          phase: "lobby",
+          version: room.version + 1,
+          expiresAt: now + LOBBY_TTL_MS,
+          graceUsed: 0,
+          startupStatus: "idle",
+          startupAttempts: 0,
+        })
+        .where(and(
+          eq(schema.rooms.code, room.code),
+          eq(schema.rooms.phase, "picking"),
+          eq(schema.rooms.startupStatus, "failed"),
+          lt(schema.rooms.expiresAt, now),
+        ))
+        .returning({ code: schema.rooms.code });
+      if (back[0]) {
+        await db
+          .update(schema.roomPlayers)
+          .set({ roleId: null, locked: 0, lockedAt: null })
+          .where(eq(schema.roomPlayers.roomCode, room.code));
+        await db.delete(schema.roomTurnMoves)
+          .where(eq(schema.roomTurnMoves.roomCode, room.code));
+        await deleteBattleRows(ctx, room.code);
       }
       continue;
     }
@@ -1200,7 +1238,13 @@ function roomSettings(room: Room): { goal: number; etfRate: number; margin: bool
 
 /* Publish a server-generated battle as the next immutable version.
    The claim still switches rooms.version from the base version, so
-   exactly one writer wins. */
+   exactly one writer wins. Month closure carries the same
+   unapplied-moves guard the old recordBattle had: a move the
+   server accepted after the simulation read the queue must never
+   be deleted unapplied by settlement / month advance, so a
+   closing publish refuses with moves_pending (the caller reloads
+   the queue, applies it, and retries) and the claim UPDATE itself
+   re-checks inside the publishing batch. */
 async function publishServerBattle(
   ctx: Ctx,
   args: {
@@ -1210,16 +1254,16 @@ async function publishServerBattle(
     appliedMoveIds?: number[];
     monthStarted: boolean;
   },
-): Promise<{ ok: boolean; version: number }> {
+): Promise<{ ok: boolean; error: string | null; version: number }> {
   const now = Date.now();
   const room = await loadRoom(ctx, args.code);
   if (!room || room.version !== args.baseVersion) {
-    return { ok: false, version: room?.version ?? 0 };
+    return { ok: false, error: "stale", version: room?.version ?? 0 };
   }
   const players = await playersOf(ctx, args.code);
   const incoming = sanitizeBattle(args.battle);
   if (!incoming || incoming.players.length !== players.length) {
-    return { ok: false, version: room.version };
+    return { ok: false, error: "bad_state", version: room.version };
   }
   const summary = room.phase === "playing" || room.phase === "finished"
     ? await loadBattleSummary(ctx, args.code, room.version)
@@ -1247,6 +1291,36 @@ async function publishServerBattle(
     }
   }
   const db = ctx.db<typeof schema>();
+  /* Month closure is atomic with move acceptance (mirrors
+     recordBattle): a publish that closes the month —
+     pendingSettle, settle/win screen, next month, final
+     settlement — must include every accepted move for that
+     month. The pre-check refuses early without writing orphan
+     rows; the claim below re-checks in the same batch, so a
+     move landing between this check and the batch also blocks
+     closure instead of disappearing. */
+  const closesMonth = roomBattle != null && (
+    (incoming.pendingSettle && !roomBattle.pendingSettle) ||
+    (roomBattle.screen === "game" && incoming.screen !== "game") ||
+    incoming.month > roomBattle.month ||
+    (incoming.finalSettled && !roomBattle.finalSettled) ||
+    (incoming.winnerSeat != null && roomBattle.winnerSeat == null));
+  const unappliedBlocking = async (): Promise<boolean> => {
+    if (!closesMonth || !roomBattle) return false;
+    const applied = new Set(args.appliedMoveIds ?? []);
+    const unapplied = await db
+      .select({ id: schema.roomTurnMoves.id })
+      .from(schema.roomTurnMoves)
+      .where(and(
+        eq(schema.roomTurnMoves.roomCode, args.code),
+        eq(schema.roomTurnMoves.month, roomBattle.month),
+        sql`${schema.roomTurnMoves.appliedAt} IS NULL`,
+      ));
+    return unapplied.some((r) => !applied.has(r.id));
+  };
+  if (await unappliedBlocking()) {
+    return { ok: false, error: "moves_pending", version: room.version };
+  }
   const maxStored = await db
     .select({
       maxVersion: sql<number>`COALESCE(MAX(${schema.roomBattle.stateVersion}), 0)`,
@@ -1262,11 +1336,28 @@ async function publishServerBattle(
     const statements: BatchItem<"sqlite">[] = [
       ...battleStatements,
       db.update(schema.rooms)
-        .set({ version, phase, expiresAt })
+        .set({
+          version, phase, expiresAt,
+          /* A landed month 1 ends startup: back to idle so a
+             later rematch starts its attempt count fresh. */
+          ...(room.phase === "picking"
+            ? { startupStatus: "idle" as const, startupAttempts: 0 }
+            : {}),
+        })
         .where(and(
           eq(schema.rooms.code, args.code),
           eq(schema.rooms.version, args.baseVersion),
           sql`(SELECT COUNT(*) FROM room_players WHERE room_code = ${args.code}) = ${players.length}`,
+          ...(closesMonth && roomBattle
+            ? [sql`NOT EXISTS (SELECT 1 FROM room_turn_moves
+                WHERE room_code = ${args.code}
+                  AND month = ${roomBattle.month}
+                  AND applied_at IS NULL
+                  ${args.appliedMoveIds?.length
+                    ? sql`AND id NOT IN (${sql.join(
+                        args.appliedMoveIds.map((id) => sql`${id}`), sql`, `)})`
+                    : sql``})`]
+            : []),
         ))
         .returning({ version: schema.rooms.version }),
     ];
@@ -1314,47 +1405,122 @@ async function publishServerBattle(
     } catch {
       const check = await loadRoom(ctx, args.code).catch(() => null);
       if (!check || check.version !== args.baseVersion) {
-        return { ok: false, version: check?.version ?? room.version };
+        return { ok: false, error: "stale", version: check?.version ?? room.version };
       }
       const orphan = await loadBattleSummary(ctx, args.code, newVersion)
         .catch(() => null);
-      if (!orphan) return { ok: false, version: room.version };
+      if (!orphan) return { ok: false, error: "record_failed", version: room.version };
       newVersion++;
-      if (attempt === 4) return { ok: false, version: room.version };
+      if (attempt === 4) return { ok: false, error: "record_failed", version: room.version };
     }
   }
   if (!claimed) {
     const check = await loadRoom(ctx, args.code).catch(() => null);
-    return { ok: false, version: check?.version ?? room.version };
+    /* The claim matched no room row. If the version is still the
+       base and a closing publish was blocked by an accepted move
+       that landed after the pre-check, that is moves_pending —
+       the caller reloads the queue and retries — not a lost
+       race against another writer. */
+    if (check && check.version === args.baseVersion &&
+        await unappliedBlocking().catch(() => false)) {
+      return { ok: false, error: "moves_pending", version: check.version };
+    }
+    return { ok: false, error: "stale", version: check?.version ?? room.version };
   }
   if (newVersion % 4 === 0 || newVersion > room.version + 1) {
     await deleteOlderBattleVersions(ctx, args.code, newVersion)
       .catch(() => undefined);
   }
   ctx.invalidateQueries();
-  return { ok: true, version: newVersion };
+  return { ok: true, error: null, version: newVersion };
 }
 
+/* Server month-1 startup, with an explicit status players can
+   see (getRoom.startupStatus): idle until everyone locks,
+   preparing while generation attempts run, failed once the
+   attempt cap is hit. A failed room stops retrying — the host
+   can send it back to the lobby (or anyone can leave), and the
+   purge does the same at the grace deadline — instead of every
+   device watching an endless "starting…" sync. */
 async function startRoomBattle(ctx: Ctx, code: string): Promise<void> {
   const room = await loadRoom(ctx, code);
   if (!room || room.phase !== "picking") return;
+  if (room.startupStatus === "failed") return;
   const players = await playersOf(ctx, code);
   if (players.length < 2 || players.some((p) => p.locked !== 1 || !p.roleId)) {
     return;
   }
-  const battle = await startServerMonth1({
-    players: players.map((p) => ({
-      seat: p.seat, name: p.name, roleId: p.roleId,
-    })),
-    settings: roomSettings(room),
-  });
-  if (!battle) return;
-  await publishServerBattle(ctx, {
-    code, baseVersion: room.version, battle, monthStarted: true,
-  });
+  const db = ctx.db<typeof schema>();
+  /* Claim this attempt atomically: concurrent polls (and a purge
+     racing them) must not each burn an attempt, and the cap is
+     enforced by the claim itself, not by a read-then-write. */
+  const claimed = await db
+    .update(schema.rooms)
+    .set({
+      startupStatus: "preparing",
+      startupAttempts: sql`${schema.rooms.startupAttempts} + 1`,
+    })
+    .where(and(
+      eq(schema.rooms.code, code),
+      eq(schema.rooms.phase, "picking"),
+      sql`${schema.rooms.startupStatus} != 'failed'`,
+      sql`${schema.rooms.startupAttempts} < ${STARTUP_MAX_ATTEMPTS}`,
+    ))
+    .returning({ attempts: schema.rooms.startupAttempts });
+  if (!claimed[0]) {
+    /* No attempt left to claim (a previous attempt died after
+       claiming the last one): surface failed instead of
+       preparing forever. */
+    await db
+      .update(schema.rooms)
+      .set({ startupStatus: "failed" })
+      .where(and(
+        eq(schema.rooms.code, code),
+        eq(schema.rooms.phase, "picking"),
+        sql`${schema.rooms.startupAttempts} >= ${STARTUP_MAX_ATTEMPTS}`,
+      ));
+    return;
+  }
+  const attempts = claimed[0].attempts;
+  let published = false;
+  try {
+    const battle = await startServerMonth1({
+      players: players.map((p) => ({
+        seat: p.seat, name: p.name, roleId: p.roleId,
+      })),
+      settings: roomSettings(room),
+    });
+    if (battle) {
+      const result = await publishServerBattle(ctx, {
+        code, baseVersion: room.version, battle, monthStarted: true,
+      });
+      published = result.ok;
+    }
+  } catch {
+    published = false;
+  }
+  if (published) return; /* publish reset startup to idle */
+  /* A publish that lost to a battle already starting (phase
+     moved on) is not a startup failure. Anything else counts
+     against the cap; at the cap the status flips to failed so
+     clients can say so and offer the way back. */
+  const live = await loadRoom(ctx, code).catch(() => null);
+  if (!live || live.phase !== "picking") return;
+  if (attempts >= STARTUP_MAX_ATTEMPTS) {
+    await db
+      .update(schema.rooms)
+      .set({ startupStatus: "failed" })
+      .where(and(
+        eq(schema.rooms.code, code),
+        eq(schema.rooms.phase, "picking"),
+      ));
+    ctx.invalidateQueries();
+  }
 }
 
-async function tickRoomBattle(ctx: Ctx, code: string): Promise<void> {
+async function tickRoomBattle(
+  ctx: Ctx, code: string, depth = 0,
+): Promise<void> {
   const now = Date.now();
   const room = await loadRoom(ctx, code);
   if (!room || room.phase !== "playing") return;
@@ -1404,13 +1570,21 @@ async function tickRoomBattle(ctx: Ctx, code: string): Promise<void> {
   if (!result?.changed) return;
   const monthStarted = result.battle.screen === "game" &&
     result.battle.month > battle.month;
-  await publishServerBattle(ctx, {
+  const published = await publishServerBattle(ctx, {
     code,
     baseVersion: room.version,
     battle: result.battle,
     appliedMoveIds: result.appliedMoveIds,
     monthStarted,
   });
+  /* A move accepted after this tick read the queue blocked the
+     month closure: reload the queue (the retry re-reads room,
+     battle and pending moves) and apply it before settling.
+     Depth-capped so a stream of late moves cannot recurse
+     forever inside one poll — the next poll ticks again. */
+  if (!published.ok && published.error === "moves_pending" && depth < 3) {
+    await tickRoomBattle(ctx, code, depth + 1);
+  }
 }
 
 async function ensureRoomSim(ctx: Ctx, code: string): Promise<void> {
@@ -1827,7 +2001,7 @@ export const Actions = {
         await db
           .update(schema.rooms)
           .set(wasAllLocked
-            ? { expiresAt, graceUsed: 0 }
+            ? { expiresAt, graceUsed: 0, startupStatus: "idle" as const, startupAttempts: 0 }
             : { expiresAt })
           .where(and(
             eq(schema.rooms.code, args.code),
@@ -2017,6 +2191,11 @@ export const Actions = {
          10 minutes); clients warn in the final minute. */
       idleReleaseAt: z.number().nullable(),
       graceUsed: z.boolean(),
+      /* Server month-1 startup: idle before everyone locks,
+         preparing while the server generates the board, failed
+         after the attempt cap (host back-to-lobby / leave, or
+         the purge returns the room to the lobby). */
+      startupStatus: z.enum(["idle", "preparing", "failed"]),
       serverNow: z.number(),
       offlineMs: z.number(),
       isDriver: z.boolean(),
@@ -2062,6 +2241,7 @@ export const Actions = {
         mySeat: null, isHost: false, isSpectator: false, spectatorCount: 0,
         hostOnline: false, hostLastSeenAgoMs: 0,
         battle: null, expiresAt: null, idleReleaseAt: null, graceUsed: false,
+        startupStatus: "idle" as const,
         serverNow: now, offlineMs: OFFLINE_MS,
         isDriver: false, driverSeat: null, pendingMoves: [],
       };
@@ -2243,6 +2423,7 @@ export const Actions = {
         expiresAt: room.expiresAt,
         idleReleaseAt: lastHumanActivityAt + IDLE_RELEASE_MS,
         graceUsed: room.graceUsed === 1,
+        startupStatus: room.startupStatus,
         serverNow: now,
         offlineMs: OFFLINE_MS,
         isDriver,
@@ -2284,7 +2465,7 @@ export const Actions = {
         .where(eq(schema.roomPlayers.roomCode, args.code));
       const started = await db
         .update(schema.rooms)
-        .set({ phase: "picking", expiresAt: now + PICKING_TTL_MS, graceUsed: 0 })
+        .set({ phase: "picking", expiresAt: now + PICKING_TTL_MS, graceUsed: 0, startupStatus: "idle", startupAttempts: 0 })
         .where(and(eq(schema.rooms.code, args.code), eq(schema.rooms.phase, "lobby")))
         .returning({ code: schema.rooms.code });
       if (!started[0]) return { ok: false, error: "bad_phase" };
@@ -2317,6 +2498,7 @@ export const Actions = {
         .set({
           phase: "lobby",
           version: room.version + 1, expiresAt: now + LOBBY_TTL_MS, graceUsed: 0,
+          startupStatus: "idle", startupAttempts: 0,
         })
         .where(and(eq(schema.rooms.code, args.code), eq(schema.rooms.phase, "picking")))
         .returning({ code: schema.rooms.code });
@@ -2756,9 +2938,15 @@ export const Actions = {
         battle: next,
         monthStarted: true,
       });
+      if (!published.ok && published.error === "moves_pending") {
+        /* An accepted move for the closing month is still queued:
+           apply it first; the next advance (or poll tick) then
+           starts the month with nothing deleted unapplied. */
+        await tickRoomBattle(ctx, args.code);
+      }
       return {
         ok: published.ok,
-        error: published.ok ? null : "stale",
+        error: published.ok ? null : (published.error ?? "stale"),
         version: published.version,
       };
     },
@@ -2812,6 +3000,7 @@ export const Actions = {
         .set({
           phase: "picking",
           version: room.version + 1, expiresAt: now + PICKING_TTL_MS, graceUsed: 0,
+          startupStatus: "idle", startupAttempts: 0,
         })
         .where(and(eq(schema.rooms.code, args.code), eq(schema.rooms.phase, "finished")))
         .returning({ code: schema.rooms.code });

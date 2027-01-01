@@ -141,6 +141,13 @@
       "when": 1798522664681,
       "tag": "0020_room_idle_watchdog",
       "breakpoints": true
+    },
+    {
+      "idx": 20,
+      "version": "6",
+      "when": 1798789203690,
+      "tag": "0021_room_startup_status",
+      "breakpoints": true
     }
   ]
 }

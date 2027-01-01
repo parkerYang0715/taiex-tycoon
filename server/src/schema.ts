@@ -31,6 +31,15 @@ export const rooms = sqliteTable("rooms", {
   createdAt: integer("created_at").notNull(),
   expiresAt: integer("expires_at").notNull(),
   graceUsed: integer("grace_used").notNull().default(0),
+  /* Server board startup (month 1 generation once everyone has
+     locked): idle before all-locked, preparing while attempts
+     run, failed after the attempt cap. A failed picking room is
+     sent back to the lobby at its grace deadline instead of
+     rolling the grace window forward forever. */
+  startupStatus: text("startup_status", {
+    enum: ["idle", "preparing", "failed"],
+  }).notNull().default("idle"),
+  startupAttempts: integer("startup_attempts").notNull().default(0),
   lastHumanActivityAt: integer("last_human_activity_at").notNull().default(0),
 });
 
