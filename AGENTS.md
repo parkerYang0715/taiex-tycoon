@@ -103,8 +103,14 @@ rebuilds of identical code — re-check after the final build,
 twice, spaced minutes apart, and tell the user to sync promptly
 while it is clear.
 - Server startup is explicit: `rooms.startup_status`
-  (idle/preparing/failed) + `startup_attempts` cap month-1
-  generation at 5 tries in `startRoomBattle()`; `getRoom` reports
+  (idle/preparing/failed) in `startRoomBattle()`, one
+  database-backed lease per room (`startup_lease_token` +
+  `startup_lease_expires_at`, 45s): concurrent polls see
+  preparing without consuming an attempt, `startup_attempts`
+  counts only completed failures (cap 5; an expired lease is
+  counted when reclaimed), and the month-1 publish claim
+  requires the live lease token so an attempt that lost its
+  lease cannot publish. `getRoom` reports
   it, the picking screen says the server is preparing the board
   (never waiting-for-host sync), failed shows host back-to-lobby /
   leave guidance, and the purge returns a failed picking room to
@@ -120,7 +126,12 @@ while it is clear.
   lives in `publishServerBattle()`'s claim batch (NOT EXISTS
   unapplied moves for the closing month excluding applied ids),
   returns `moves_pending`, and `tickRoomBattle()` reloads the
-  queue and retries (depth-capped).
+  queue and retries (depth-capped). A move that produces a
+  winner stops execution of later queued moves, but every
+  already-accepted move behind it gets a terminal
+  `outcome = 'game_ended'` (rejected feed event) stamped in the
+  same batch as the winning board — never executed, never
+  silently deleted, and the guard counts it as included.
 - Final settlement counts as done only when the board on screen
   is the server-confirmed final board (`finalSettleConfirmed()`);
   `settling` serializes attempts and the done flags are set

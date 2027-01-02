@@ -85,7 +85,8 @@ async function runStatements(
 const LOBBY_TTL_MS = 15 * 60 * 1000;
 const PICKING_TTL_MS = 2 * 60 * 1000;
 const PICKING_GRACE_MS = 60 * 1000; /* server-start window after auto-lock */
-const STARTUP_MAX_ATTEMPTS = 5; /* month-1 generation tries before failed */
+const STARTUP_MAX_ATTEMPTS = 5; /* completed month-1 failures before failed */
+const STARTUP_LEASE_MS = 45_000; /* one startup attempt per room; expiry = worker gone */
 const BATTLE_TTL_MS = 2 * 60 * 60 * 1000;
 const FINAL_REVEAL_MS = 20_000; /* settler gets secrets/unfrozen battle */
 const STALE_MS = 8_000; /* host considered gone for final-settle election */
@@ -389,6 +390,8 @@ async function purgeExpiredInner(ctx: Ctx, now: number): Promise<void> {
           graceUsed: 0,
           startupStatus: "idle",
           startupAttempts: 0,
+          startupLeaseToken: null,
+          startupLeaseExpiresAt: 0,
         })
         .where(and(
           eq(schema.rooms.code, room.code),
@@ -1117,7 +1120,7 @@ async function recordBattle(
   ];
   if (args.appliedMoveIds?.length) {
     statements.push(db.run(sql`
-      UPDATE room_turn_moves SET applied_at = ${now}
+      UPDATE room_turn_moves SET applied_at = ${now}, outcome = 'applied'
       WHERE room_code = ${args.code} AND applied_at IS NULL
         AND id IN (${sql.join(
           args.appliedMoveIds.map((id) => sql`${id}`), sql`, `)})
@@ -1244,7 +1247,15 @@ function roomSettings(room: Room): { goal: number; etfRate: number; margin: bool
    be deleted unapplied by settlement / month advance, so a
    closing publish refuses with moves_pending (the caller reloads
    the queue, applies it, and retries) and the claim UPDATE itself
-   re-checks inside the publishing batch. */
+   re-checks inside the publishing batch. Moves the simulation
+   terminalized as game_ended (accepted behind a winning move,
+   never executed) count as included in the closure and get their
+   outcome stamped in this same batch, guarded on the claim.
+   A month-1 publish additionally requires the caller's startup
+   lease to still be the room's live lease, in the claim itself:
+   an attempt that lost its lease (expired and reclaimed, or
+   cleared by a return to the lobby / a picking joiner) can never
+   publish its board over the current attempt. */
 async function publishServerBattle(
   ctx: Ctx,
   args: {
@@ -1252,6 +1263,8 @@ async function publishServerBattle(
     baseVersion: number;
     battle: Battle;
     appliedMoveIds?: number[];
+    gameEndedMoveIds?: number[];
+    startupLeaseToken?: string;
     monthStarted: boolean;
   },
 ): Promise<{ ok: boolean; error: string | null; version: number }> {
@@ -1260,6 +1273,16 @@ async function publishServerBattle(
   if (!room || room.version !== args.baseVersion) {
     return { ok: false, error: "stale", version: room?.version ?? 0 };
   }
+  if (room.phase === "picking" &&
+      (room.startupLeaseToken == null ||
+       room.startupLeaseToken !== args.startupLeaseToken ||
+       room.startupLeaseExpiresAt <= now)) {
+    return { ok: false, error: "stale", version: room.version };
+  }
+  const terminalMoveIds = [
+    ...(args.appliedMoveIds ?? []),
+    ...(args.gameEndedMoveIds ?? []),
+  ];
   const players = await playersOf(ctx, args.code);
   const incoming = sanitizeBattle(args.battle);
   if (!incoming || incoming.players.length !== players.length) {
@@ -1307,7 +1330,7 @@ async function publishServerBattle(
     (incoming.winnerSeat != null && roomBattle.winnerSeat == null));
   const unappliedBlocking = async (): Promise<boolean> => {
     if (!closesMonth || !roomBattle) return false;
-    const applied = new Set(args.appliedMoveIds ?? []);
+    const applied = new Set(terminalMoveIds);
     const unapplied = await db
       .select({ id: schema.roomTurnMoves.id })
       .from(schema.roomTurnMoves)
@@ -1339,38 +1362,59 @@ async function publishServerBattle(
         .set({
           version, phase, expiresAt,
           /* A landed month 1 ends startup: back to idle so a
-             later rematch starts its attempt count fresh. */
+             later rematch starts its failure count fresh, and
+             the lease is released with the claim. */
           ...(room.phase === "picking"
-            ? { startupStatus: "idle" as const, startupAttempts: 0 }
+            ? {
+                startupStatus: "idle" as const, startupAttempts: 0,
+                startupLeaseToken: null, startupLeaseExpiresAt: 0,
+              }
             : {}),
         })
         .where(and(
           eq(schema.rooms.code, args.code),
           eq(schema.rooms.version, args.baseVersion),
           sql`(SELECT COUNT(*) FROM room_players WHERE room_code = ${args.code}) = ${players.length}`,
+          ...(room.phase === "picking"
+            ? [sql`${schema.rooms.startupLeaseToken} = ${args.startupLeaseToken ?? ""}
+                  AND ${schema.rooms.startupLeaseExpiresAt} > ${now}`]
+            : []),
           ...(closesMonth && roomBattle
             ? [sql`NOT EXISTS (SELECT 1 FROM room_turn_moves
                 WHERE room_code = ${args.code}
                   AND month = ${roomBattle.month}
                   AND applied_at IS NULL
-                  ${args.appliedMoveIds?.length
+                  ${terminalMoveIds.length
                     ? sql`AND id NOT IN (${sql.join(
-                        args.appliedMoveIds.map((id) => sql`${id}`), sql`, `)})`
+                        terminalMoveIds.map((id) => sql`${id}`), sql`, `)})`
                     : sql``})`]
             : []),
         ))
         .returning({ version: schema.rooms.version }),
     ];
-    if (args.appliedMoveIds?.length) {
-      statements.push(db.run(sql`
-        UPDATE room_turn_moves SET applied_at = ${now}
-        WHERE room_code = ${args.code} AND applied_at IS NULL
-          AND id IN (${sql.join(
-            args.appliedMoveIds.map((id) => sql`${id}`), sql`, `)})
-          AND EXISTS (SELECT 1 FROM rooms
-                      WHERE code = ${args.code} AND version = ${version})
-      `));
-    }
+    /* Terminal outcomes ride the publishing batch, guarded on
+       the claim landing: applied moves executed on this board,
+       game_ended moves were accepted behind the winner and were
+       not executed. Chunked so each statement stays under the
+       public database's bound-parameter cap. */
+    const outcomeStatements = (
+      ids: number[] | undefined, outcome: "applied" | "game_ended",
+    ): void => {
+      if (!ids?.length) return;
+      for (let i = 0; i < ids.length; i += 80) {
+        statements.push(db.run(sql`
+          UPDATE room_turn_moves
+          SET applied_at = ${now}, outcome = ${outcome}
+          WHERE room_code = ${args.code} AND applied_at IS NULL
+            AND id IN (${sql.join(
+              ids.slice(i, i + 80).map((id) => sql`${id}`), sql`, `)})
+            AND EXISTS (SELECT 1 FROM rooms
+                        WHERE code = ${args.code} AND version = ${version})
+        `));
+      }
+    };
+    outcomeStatements(args.appliedMoveIds, "applied");
+    outcomeStatements(args.gameEndedMoveIds, "game_ended");
     if (args.monthStarted) {
       statements.push(db.run(sql`
         DELETE FROM room_turn_moves
@@ -1437,11 +1481,23 @@ async function publishServerBattle(
 
 /* Server month-1 startup, with an explicit status players can
    see (getRoom.startupStatus): idle until everyone locks,
-   preparing while generation attempts run, failed once the
-   attempt cap is hit. A failed room stops retrying — the host
-   can send it back to the lobby (or anyone can leave), and the
-   purge does the same at the grace deadline — instead of every
-   device watching an endless "starting…" sync. */
+   preparing while an attempt runs, failed once the failure cap
+   is hit. A failed room stops retrying — the host can send it
+   back to the lobby (or anyone can leave), and the purge does
+   the same at the grace deadline — instead of every device
+   watching an endless "starting…" sync.
+
+   One database-backed lease per room: exactly one attempt runs
+   at a time. Concurrent callers (six polls through separate
+   action instances while the opening write is still in flight)
+   fail the lease claim, see preparing, and consume nothing —
+   claiming used to burn an attempt per poll, so the sixth poll
+   reported failed before any write had completed. Only an
+   attempt that actually fails counts, recorded by the lease
+   holder itself; a lease that expires with its worker gone is
+   counted as that attempt's failure when it is reclaimed, and
+   the old holder can no longer publish (the publish claim
+   requires the live lease token). */
 async function startRoomBattle(ctx: Ctx, code: string): Promise<void> {
   const room = await loadRoom(ctx, code);
   if (!room || room.phase !== "picking") return;
@@ -1451,38 +1507,71 @@ async function startRoomBattle(ctx: Ctx, code: string): Promise<void> {
     return;
   }
   const db = ctx.db<typeof schema>();
-  /* Claim this attempt atomically: concurrent polls (and a purge
-     racing them) must not each burn an attempt, and the cap is
-     enforced by the claim itself, not by a read-then-write. */
+  const now = Date.now();
+  const leaseToken = crypto.randomUUID();
+  /* Claim the lease atomically. The claim lands only while no
+     live lease exists and a further attempt is allowed:
+     startupAttempts counts completed failures, and reclaiming
+     an expired lease first counts the dead attempt, so the
+     guard is failures + (expired lease ? 1 : 0) < cap. */
   const claimed = await db
     .update(schema.rooms)
     .set({
       startupStatus: "preparing",
-      startupAttempts: sql`${schema.rooms.startupAttempts} + 1`,
+      startupAttempts: sql`${schema.rooms.startupAttempts} +
+        CASE WHEN ${schema.rooms.startupLeaseToken} IS NOT NULL
+             THEN 1 ELSE 0 END`,
+      startupLeaseToken: leaseToken,
+      startupLeaseExpiresAt: now + STARTUP_LEASE_MS,
     })
     .where(and(
       eq(schema.rooms.code, code),
       eq(schema.rooms.phase, "picking"),
       sql`${schema.rooms.startupStatus} != 'failed'`,
-      sql`${schema.rooms.startupAttempts} < ${STARTUP_MAX_ATTEMPTS}`,
+      sql`(${schema.rooms.startupLeaseToken} IS NULL
+           OR ${schema.rooms.startupLeaseExpiresAt} <= ${now})`,
+      sql`${schema.rooms.startupAttempts} +
+          CASE WHEN ${schema.rooms.startupLeaseToken} IS NOT NULL
+               THEN 1 ELSE 0 END < ${STARTUP_MAX_ATTEMPTS}`,
     ))
-    .returning({ attempts: schema.rooms.startupAttempts });
+    .returning({ code: schema.rooms.code });
   if (!claimed[0]) {
-    /* No attempt left to claim (a previous attempt died after
-       claiming the last one): surface failed instead of
-       preparing forever. */
-    await db
+    /* Another attempt holds the lease (the common case: just
+       report preparing), or no attempt is left. Surface failed
+       only when the failure cap is genuinely reached: the last
+       attempt's lease expired unrecorded, or the recorded
+       failures already hit the cap with no lease held. A live
+       lease matches neither update. */
+    const deadLast = await db
       .update(schema.rooms)
-      .set({ startupStatus: "failed" })
+      .set({
+        startupStatus: "failed",
+        startupAttempts: sql`${schema.rooms.startupAttempts} + 1`,
+        startupLeaseToken: null,
+        startupLeaseExpiresAt: 0,
+      })
       .where(and(
         eq(schema.rooms.code, code),
         eq(schema.rooms.phase, "picking"),
-        sql`${schema.rooms.startupAttempts} >= ${STARTUP_MAX_ATTEMPTS}`,
-      ));
+        sql`${schema.rooms.startupLeaseToken} IS NOT NULL`,
+        sql`${schema.rooms.startupLeaseExpiresAt} <= ${now}`,
+        sql`${schema.rooms.startupAttempts} + 1 >= ${STARTUP_MAX_ATTEMPTS}`,
+      ))
+      .returning({ code: schema.rooms.code });
+    if (!deadLast[0]) {
+      await db
+        .update(schema.rooms)
+        .set({ startupStatus: "failed" })
+        .where(and(
+          eq(schema.rooms.code, code),
+          eq(schema.rooms.phase, "picking"),
+          sql`${schema.rooms.startupLeaseToken} IS NULL`,
+          sql`${schema.rooms.startupAttempts} >= ${STARTUP_MAX_ATTEMPTS}`,
+        ));
+    }
     return;
   }
-  const attempts = claimed[0].attempts;
-  let published = false;
+  let publishError: string | null = null;
   try {
     const battle = await startServerMonth1({
       players: players.map((p) => ({
@@ -1490,32 +1579,60 @@ async function startRoomBattle(ctx: Ctx, code: string): Promise<void> {
       })),
       settings: roomSettings(room),
     });
-    if (battle) {
+    if (!battle) {
+      publishError = "record_failed";
+    } else {
       const result = await publishServerBattle(ctx, {
         code, baseVersion: room.version, battle, monthStarted: true,
+        startupLeaseToken: leaseToken,
       });
-      published = result.ok;
+      if (result.ok) return; /* publish reset startup + lease */
+      publishError = result.error;
     }
   } catch {
-    published = false;
+    publishError = "record_failed";
   }
-  if (published) return; /* publish reset startup to idle */
-  /* A publish that lost to a battle already starting (phase
-     moved on) is not a startup failure. Anything else counts
-     against the cap; at the cap the status flips to failed so
-     clients can say so and offer the way back. */
+  /* This attempt did not publish. If the room moved on (battle
+     started, back to lobby), that is not a startup failure.
+     A stale publish while still picking means the roster
+     changed under the attempt (a joiner/leave) or the lease was
+     lost: release the lease without counting, token-guarded so
+     a lost lease (already counted at reclaim) is untouched,
+     and the next poll retries from the current roster. Any
+     other failure is a completed failure: count it, release
+     the lease, and flip to failed at the cap. Both updates are
+     token-guarded, so an attempt that lost its lease can
+     neither count twice nor disturb the current holder. */
   const live = await loadRoom(ctx, code).catch(() => null);
   if (!live || live.phase !== "picking") return;
-  if (attempts >= STARTUP_MAX_ATTEMPTS) {
+  if (publishError === "stale") {
     await db
       .update(schema.rooms)
-      .set({ startupStatus: "failed" })
+      .set({ startupLeaseToken: null, startupLeaseExpiresAt: 0 })
       .where(and(
         eq(schema.rooms.code, code),
         eq(schema.rooms.phase, "picking"),
+        eq(schema.rooms.startupLeaseToken, leaseToken),
       ));
-    ctx.invalidateQueries();
+    return;
   }
+  const failed = await db
+    .update(schema.rooms)
+    .set({
+      startupAttempts: sql`${schema.rooms.startupAttempts} + 1`,
+      startupStatus: sql`CASE WHEN ${schema.rooms.startupAttempts} + 1
+                              >= ${STARTUP_MAX_ATTEMPTS}
+                              THEN 'failed' ELSE 'preparing' END`,
+      startupLeaseToken: null,
+      startupLeaseExpiresAt: 0,
+    })
+    .where(and(
+      eq(schema.rooms.code, code),
+      eq(schema.rooms.phase, "picking"),
+      eq(schema.rooms.startupLeaseToken, leaseToken),
+    ))
+    .returning({ status: schema.rooms.startupStatus });
+  if (failed[0]?.status === "failed") ctx.invalidateQueries();
 }
 
 async function tickRoomBattle(
@@ -1575,6 +1692,7 @@ async function tickRoomBattle(
     baseVersion: room.version,
     battle: result.battle,
     appliedMoveIds: result.appliedMoveIds,
+    gameEndedMoveIds: result.gameEndedMoveIds,
     monthStarted,
   });
   /* A move accepted after this tick read the queue blocked the
@@ -2001,7 +2119,7 @@ export const Actions = {
         await db
           .update(schema.rooms)
           .set(wasAllLocked
-            ? { expiresAt, graceUsed: 0, startupStatus: "idle" as const, startupAttempts: 0 }
+            ? { expiresAt, graceUsed: 0, startupStatus: "idle" as const, startupAttempts: 0, startupLeaseToken: null, startupLeaseExpiresAt: 0 }
             : { expiresAt })
           .where(and(
             eq(schema.rooms.code, args.code),
@@ -2465,7 +2583,7 @@ export const Actions = {
         .where(eq(schema.roomPlayers.roomCode, args.code));
       const started = await db
         .update(schema.rooms)
-        .set({ phase: "picking", expiresAt: now + PICKING_TTL_MS, graceUsed: 0, startupStatus: "idle", startupAttempts: 0 })
+        .set({ phase: "picking", expiresAt: now + PICKING_TTL_MS, graceUsed: 0, startupStatus: "idle", startupAttempts: 0, startupLeaseToken: null, startupLeaseExpiresAt: 0 })
         .where(and(eq(schema.rooms.code, args.code), eq(schema.rooms.phase, "lobby")))
         .returning({ code: schema.rooms.code });
       if (!started[0]) return { ok: false, error: "bad_phase" };
@@ -2499,6 +2617,7 @@ export const Actions = {
           phase: "lobby",
           version: room.version + 1, expiresAt: now + LOBBY_TTL_MS, graceUsed: 0,
           startupStatus: "idle", startupAttempts: 0,
+          startupLeaseToken: null, startupLeaseExpiresAt: 0,
         })
         .where(and(eq(schema.rooms.code, args.code), eq(schema.rooms.phase, "picking")))
         .returning({ code: schema.rooms.code });
@@ -3001,6 +3120,7 @@ export const Actions = {
           phase: "picking",
           version: room.version + 1, expiresAt: now + PICKING_TTL_MS, graceUsed: 0,
           startupStatus: "idle", startupAttempts: 0,
+          startupLeaseToken: null, startupLeaseExpiresAt: 0,
         })
         .where(and(eq(schema.rooms.code, args.code), eq(schema.rooms.phase, "finished")))
         .returning({ code: schema.rooms.code });

@@ -165,7 +165,12 @@ export async function tickServerBattle(input: {
   now: number;
   monthDeadlineAt: number | null;
   battleExpiresAt: number;
-}): Promise<{ battle: Battle; appliedMoveIds: number[]; changed: boolean } | null> {
+}): Promise<{
+  battle: Battle;
+  appliedMoveIds: number[];
+  gameEndedMoveIds: number[];
+  changed: boolean;
+} | null> {
   return withSim(async () => {
     const engine = await loadGame();
     engine.G = restoreEngineBattle(engine, input.battle, input.settings);
@@ -173,13 +178,49 @@ export async function tickServerBattle(input: {
     if (!g) return null;
     let mutated = false;
     const appliedMoveIds: number[] = [];
+    const gameEndedMoveIds: number[] = [];
     const newEvents: Array<Record<string, unknown>> = [];
     const monthMoves = input.moves
       .filter((m) => m.month === g.month)
       .sort((a, b) => a.id - b.id);
 
+    /* A winning move ends execution, but moves already accepted
+       behind it in the queue must not strand: each gets a
+       terminal game_ended outcome (a rejected feed event for its
+       sender, outcome stamped by the publish batch) instead of
+       being executed, deleted, or blocking the winning board
+       behind the month-closure guard forever. */
+    const terminalizeRemaining = (): void => {
+      for (const move of monthMoves) {
+        if (appliedMoveIds.includes(move.id) ||
+            gameEndedMoveIds.includes(move.id)) {
+          continue;
+        }
+        gameEndedMoveIds.push(move.id);
+        newEvents.push({
+          type: "rejected",
+          seat: move.seat,
+          kind: move.kind,
+          moveId: move.id,
+          ok: false,
+          side: move.tradeSide ?? undefined,
+          code: move.stockCode ?? undefined,
+          reason: "\u0001遊戲已結束，這個行動未執行。" +
+            "\u0002Game ended — this move was not executed.\u0003",
+        });
+        mutated = true;
+      }
+    };
+
     if (g.winner) {
-      return { battle: snapshot(engine)!, appliedMoveIds, changed: false };
+      terminalizeRemaining();
+      if (newEvents.length) stampEvents(g, newEvents, input.now);
+      return {
+        battle: snapshot(engine)!,
+        appliedMoveIds,
+        gameEndedMoveIds,
+        changed: mutated,
+      };
     }
 
     const onSettle = g.settledForMonth === g.month && !g.winner;
@@ -289,10 +330,15 @@ export async function tickServerBattle(input: {
       }
     }
 
+    /* Winner from any path above (a queued move, timeout/CPU
+       drive, settlement, or the final force-settle): stop
+       executing and terminalize whatever accepted moves remain. */
+    if (engine.G?.winner) terminalizeRemaining();
+
     if (engine.G && newEvents.length) stampEvents(engine.G, newEvents, input.now);
     const battle = snapshot(engine);
     if (!battle) return null;
-    return { battle, appliedMoveIds, changed: mutated };
+    return { battle, appliedMoveIds, gameEndedMoveIds, changed: mutated };
   });
 }
 

@@ -32,14 +32,22 @@ export const rooms = sqliteTable("rooms", {
   expiresAt: integer("expires_at").notNull(),
   graceUsed: integer("grace_used").notNull().default(0),
   /* Server board startup (month 1 generation once everyone has
-     locked): idle before all-locked, preparing while attempts
-     run, failed after the attempt cap. A failed picking room is
+     locked): idle before all-locked, preparing while an attempt
+     runs, failed after the failure cap. Exactly one startup
+     attempt per room holds the lease (token + expiry) at a time:
+     concurrent polls see preparing without consuming an attempt,
+     startupAttempts counts only attempts that actually failed
+     (including a lease that expired with its worker gone, counted
+     when the lease is reclaimed), and an attempt that lost its
+     lease can no longer publish month 1. A failed picking room is
      sent back to the lobby at its grace deadline instead of
      rolling the grace window forward forever. */
   startupStatus: text("startup_status", {
     enum: ["idle", "preparing", "failed"],
   }).notNull().default("idle"),
   startupAttempts: integer("startup_attempts").notNull().default(0),
+  startupLeaseToken: text("startup_lease_token"),
+  startupLeaseExpiresAt: integer("startup_lease_expires_at").notNull().default(0),
   lastHumanActivityAt: integer("last_human_activity_at").notNull().default(0),
 });
 
@@ -92,6 +100,11 @@ export const roomTurnMoves = sqliteTable("room_turn_moves", {
   moveReceiptTag: text("move_receipt_tag").notNull(),
   createdAt: integer("created_at").notNull(),
   appliedAt: integer("applied_at"),
+  /* Terminal outcome, stamped in the same batch that publishes
+     the board: applied = executed on the board; game_ended =
+     accepted before a winning move but never executed because
+     the match ended first. Null while still queued. */
+  outcome: text("outcome", { enum: ["applied", "game_ended"] }),
 });
 
 /* Spectators (e.g. a TV): watch public info only, never occupy a

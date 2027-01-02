@@ -34,7 +34,13 @@
 - Every SQL statement binds at most 90 parameters (public database cap is
   100); multi-row inserts chunk by derived columns-per-row.
 - Move queue `room_turn_moves`: one typed row per action with a dedupe tag
-  so retries never double-queue. Moves die with the room/month.
+  so retries never double-queue. Moves die with the room/month. A move
+  accepted behind a winning move is never executed or deleted: it gets a
+  terminal `game_ended` outcome in the same batch as the winning board.
+- Month-1 startup holds one database lease per room (45s): concurrent
+  polls see `preparing` without consuming an attempt, only completed
+  failures count toward the cap of 5, an expired lease is reclaimed
+  (counting the dead attempt), and a lost lease cannot publish.
 - Identity: device tag lives in device memory only; the server derives seat
   and host from it. Reclaiming a seat needs room code + original name +
   return code; tags rotate on reclaim and expire with the room.
